@@ -1,4 +1,6 @@
 import importlib
+import io
+import json
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -6,6 +8,43 @@ verify_sync = importlib.import_module("verify-sync")
 
 
 class VerifySyncTest(unittest.TestCase):
+    def run_mapping_check(self, mappings, sources):
+        def catalog(source, destination):
+            tables = {name: [("id", "int", 1)] for name in sources[source]}
+            return tables, {"orders": ("MergeTree", {"id": "Int32"})}
+
+        with patch.object(verify_sync, "catalog", side_effect=catalog), \
+                patch.object(verify_sync, "databases") as databases, \
+                patch("sys.argv", ["verify-sync.py", *mappings]), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            mysql, ch = MagicMock(), MagicMock()
+            mysql.fetchone.return_value = (0,)
+            ch.execute.return_value = [(0,)]
+            databases.return_value.__enter__.return_value = (mysql, ch)
+            code = verify_sync.main()
+            return code, json.loads(output.getvalue()), databases.call_count
+
+    def test_rejects_table_collisions_within_and_across_source_databases(self):
+        for mappings, sources in [(["src:dst"], {"src": ["Orders", "orders"]}),
+                                  (["a:dst", "b:dst"], {"a": ["Orders"], "b": ["orders"]})]:
+            with self.subTest(mappings=mappings):
+                code, report, scans = self.run_mapping_check(mappings, sources)
+                self.assertEqual(1, code)
+                self.assertFalse(report["ok"])
+                self.assertEqual(2, report["failures"])
+                self.assertEqual(0, scans)
+                for result in report["results"]:
+                    self.assertEqual("TargetCollision", result["error"])
+                    self.assertEqual("orders", result["target_table"])
+
+    def test_identical_names_in_different_destinations_do_not_collide(self):
+        code, report, scans = self.run_mapping_check(
+            ["a:one", "a:one", "b:two"], {"a": ["Orders"], "b": ["orders"]})
+        self.assertEqual(0, code)
+        self.assertTrue(report["ok"])
+        self.assertEqual(2, scans)
+        self.assertEqual(2, report["tables"])
+
     def test_bit_representations(self):
         normalize = verify_sync.normalize
         self.assertEqual(normalize(b"\x01", "bit"), normalize(True, "bit"))

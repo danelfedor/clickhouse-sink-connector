@@ -7,7 +7,7 @@ port). Run against quiescent tables after replication catches up. No row values,
 query text, connection arguments or exception messages are written to the report.
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -90,6 +90,38 @@ def lookup(names, requested):
     if len(matches) != 1:
         raise LookupError("missing or ambiguous identifier")
     return matches[0]
+
+
+def plan_checks(mappings, results):
+    # Resolve every mapping before scheduling scans. Different source databases
+    # can share a destination, and case folding may collapse distinct table names.
+    claims = defaultdict(list)
+    for source, destination in mappings:
+        try:
+            tables, targets = catalog(source, destination)
+            if not tables:
+                raise LookupError("empty database selection")
+        except Exception as exc:
+            results.append({"source": source, "destination": destination, "stage": "catalog",
+                            "ok": False, **error_info(exc)})
+            continue
+        for name, columns in tables.items():
+            try:
+                target = lookup(targets, name.lower())
+            except LookupError as exc:
+                results.append({"source": source, "destination": destination, "table": name,
+                                "stage": "target_table", "ok": False, **error_info(exc)})
+                continue
+            claims[destination, target].append((source, name, columns, targets))
+
+    for (destination, target), entries in claims.items():
+        for source, name, columns, targets in entries:
+            if len(entries) > 1:
+                results.append({"source": source, "destination": destination, "table": name,
+                                "target_table": target, "stage": "mapping", "ok": False,
+                                "error": "TargetCollision"})
+            else:
+                yield source, destination, name, columns, targets
 
 
 TEMPORAL = {"date", "time", "datetime", "timestamp"}
@@ -309,7 +341,7 @@ def main():
         parser.error("workers must be 1..8 and sample-size 1..1024")
     if args.require_replicas is not None and args.require_replicas < 1:
         parser.error("--require-replicas must be positive")
-    mappings = [item.split(":") for item in args.mapping]
+    mappings = [item.split(":") for item in dict.fromkeys(args.mapping)]
     if any(len(pair) != 2 or not all(pair) for pair in mappings):
         parser.error("each mapping must be SOURCE:TARGET")
     started = time.monotonic()
@@ -318,21 +350,12 @@ def main():
         report["require_replicas"] = args.require_replicas
     results = report["results"]
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for source, destination in mappings:
-            try:
-                tables, targets = catalog(source, destination)
-                if not tables:
-                    raise LookupError("empty database selection")
-                jobs = [pool.submit(verify, source, destination, table, columns, targets,
-                                    args.sample_size, args.full_time, args.require_replicas)
-                        for table, columns in tables.items()]
-                for job in as_completed(jobs):
-                    results.append(job.result())
-                    if args.report:
-                        save(args.report, report)
-            except Exception as exc:
-                results.append({"source": source, "destination": destination, "stage": "catalog",
-                                "ok": False, **error_info(exc)})
+        jobs = [pool.submit(verify, *check, args.sample_size, args.full_time, args.require_replicas)
+                for check in plan_checks(mappings, results)]
+        for job in as_completed(jobs):
+            results.append(job.result())
+            if args.report:
+                save(args.report, report)
     results.sort(key=lambda item: (item["source"], item.get("table", "")))
     report.update(complete=True, ok=all(item["ok"] for item in results),
                   tables=sum("table" in item for item in results),
