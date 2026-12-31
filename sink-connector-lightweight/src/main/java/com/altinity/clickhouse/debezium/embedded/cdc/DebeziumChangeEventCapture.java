@@ -102,8 +102,11 @@ public class DebeziumChangeEventCapture {
             }
         }
 
-        DBCredentials dbCredentials = parseDBConfiguration(config);
-        systemDbConnection = setSystemDbConnection(dbCredentials, config);
+        if (writer == null) {
+            systemDbConnection = setSystemDbConnection(parseDBConfiguration(config), config);
+        } else {
+            systemDbConnection = writer.getConnection();
+        }
         if (!replicated && ReplicatedJdbcStorage.OFFSET.usesClickHouse(props)) {
             try {
                 debeziumJdbcStorageOperations.createDatabaseForDebeziumStorage(systemDbConnection, props);
@@ -167,8 +170,8 @@ public class DebeziumChangeEventCapture {
                                     log.debug("Connector started");
                                     // JdbcSchemaHistory owns creation on its configured JDBC endpoint.
                                     if (ReplicatedJdbcStorage.OFFSET.usesClickHouse(props)) {
-                                        try {
-                                            debeziumJdbcStorageOperations.createViewForShowReplicaStatus(systemDbConnection, config, props);
+                                        try (Connection storage = DebeziumJdbcStorageOperations.openOffsetConnection(props)) {
+                                            debeziumJdbcStorageOperations.createViewForShowReplicaStatus(storage, config, props);
                                         } catch (Exception e) {
                                             log.error("Error creating view for replica status", e);
                                         }
@@ -195,12 +198,14 @@ public class DebeziumChangeEventCapture {
             });
             //engine.run();
 
-        } catch (Exception e) {
-            log.error("Exception", e);
-            //   throw new RuntimeException(e);
-            if(this.engine != null) {
-                this.engine.close();;
+        } catch (Exception failure) {
+            if (executor != null) {
+                executor.shutdownNow();
             }
+            if (engine != null) {
+                engine.close();
+            }
+            throw new ConnectException("Cannot initialize Debezium engine", failure);
         }
 
     }
@@ -248,6 +253,10 @@ public class DebeziumChangeEventCapture {
         }
     }
 
+    public boolean hasEngine() {
+        return engine != null;
+    }
+
     public void stop() throws IOException {
         // The engine occupies the executor until close() signals the polling loop to exit.
         singleThreadDebeziumEventExecutor.shutdown();
@@ -261,10 +270,10 @@ public class DebeziumChangeEventCapture {
             }
             try {
                 if (!singleThreadDebeziumEventExecutor.awaitTermination(60, TimeUnit.SECONDS)) {
-                    log.warn("Timed out waiting for the Debezium engine to stop");
+                    throw new IOException("Timed out waiting for the Debezium engine to stop");
                 }
                 if (executor != null && !executor.awaitTermination(60, TimeUnit.SECONDS)) {
-                    log.warn("Timed out waiting for the ClickHouse writer to stop");
+                    throw new IOException("Timed out waiting for the ClickHouse writer to stop");
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();

@@ -1,6 +1,13 @@
+import com.altinity.clickhouse.debezium.embedded.ClickHouseDebeziumEmbeddedApplication;
 import com.altinity.clickhouse.debezium.embedded.cdc.DebeziumJdbcStorageOperations;
+import com.altinity.clickhouse.debezium.embedded.cdc.DebeziumOffsetStorage;
+import org.json.simple.JSONArray;
+import org.json.simple.JSONObject;
+import org.json.simple.parser.JSONParser;
 import com.altinity.clickhouse.debezium.embedded.ddl.parser.MySQLDDLParserService;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
+import com.altinity.clickhouse.sink.connector.db.BaseDbWriter;
+import com.altinity.clickhouse.sink.connector.db.HikariDbSource;
 import com.altinity.clickhouse.sink.connector.db.DbKafkaOffsetWriter;
 import com.altinity.clickhouse.sink.connector.db.DbWriter;
 import com.altinity.clickhouse.sink.connector.db.operations.ClickHouseAutoCreateTable;
@@ -81,6 +88,8 @@ class ReplicatedClickHouseCheck {
             props.setProperty(prefix + "user", USER);
             props.setProperty(prefix + "password", PASSWORD);
         }
+        props.setProperty("name", "custom-check");
+        props.setProperty("topic.prefix", "replica-source");
         props.setProperty("offset.storage.jdbc.offset.table.name", DB + ".offsets_log");
         props.setProperty("schema.history.internal.jdbc.schema.history.table.name", DB + ".history_log");
         DebeziumJdbcStorageOperations.configureStorage(props, true);
@@ -95,7 +104,7 @@ class ReplicatedClickHouseCheck {
         try {
             history.start();
             if (write) {
-                history.record(Map.of("server", "test"), Map.of("pos", 1), DB, null,
+                history.record(Map.of("server", props.getProperty("topic.prefix")), Map.of("pos", 1), DB, null,
                         "CREATE TABLE t (id int)", new TableChanges(), Instant.now());
             }
             if (!history.exists()) throw new AssertionError("Schema history missing");
@@ -112,16 +121,100 @@ class ReplicatedClickHouseCheck {
         store.configure(new StandaloneConfig(options));
         try {
             store.start();
-            var key = store.toByteBuffer("topic");
-            var value = store.toByteBuffer("42");
+            var key = store.toByteBuffer(new DebeziumOffsetStorage().getOffsetKey(props));
+            var value = store.toByteBuffer("{\"pos\":42}");
             if (write) {
-                store.set(Map.of(key, value), null).get(15, TimeUnit.SECONDS);
+                store.set(Map.of(key, store.toByteBuffer("{\"pos\":1}")), null).get(15, TimeUnit.SECONDS);
+                var other = store.toByteBuffer("[\"custom-check\",{\"server\":\"other-source\"}]");
+                store.set(Map.of(key, value, other, store.toByteBuffer("{\"pos\":70}")), null).get(15, TimeUnit.SECONDS);
             } else if (!value.equals(store.get(List.of(key)).get(15, TimeUnit.SECONDS).get(key))) {
                 throw new AssertionError("Offset not recovered from second replica");
             }
         } finally {
             store.stop();
         }
+    }
+
+    private static void syncTables(Statement a, Statement b) throws Exception {
+        for (var node : List.of(a, b)) {
+            node.execute("SYSTEM SYNC DATABASE REPLICA " + DB);
+            for (var table : List.of("keyed", "keyless", "business", "kafka_offsets", "offsets_log", "history_log")) {
+                node.execute("SYSTEM SYNC REPLICA " + DB + "." + table);
+            }
+        }
+    }
+
+    private static void checkManagement(Connection admin, Statement a, Statement b) throws Exception {
+        var operations = new DebeziumJdbcStorageOperations();
+        var storage = new DebeziumOffsetStorage();
+        var props = stateSettings(FIRST);
+        // Use a different current database to ensure management queries retain their qualifier.
+        String previous = storage.getDebeziumStorageStatusQuery(props, admin);
+        if (!"{\"pos\":42}".equals(previous)) throw new AssertionError("Wrong checkpoint before update");
+        Connection failing = (Connection) java.lang.reflect.Proxy.newProxyInstance(
+                ReplicatedClickHouseCheck.class.getClassLoader(), new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("prepareStatement")
+                            && args[0].toString().toUpperCase(Locale.ROOT).startsWith("INSERT")) {
+                        throw new java.sql.SQLException("Expected insert failure");
+                    }
+                    return method.invoke(admin, args);
+                });
+        try {
+            operations.updateDebeziumStorageStatus(failing, CONFIG, props, "bin.0002", "45", null);
+            throw new AssertionError("Offset update unexpectedly succeeded");
+        } catch (java.sql.SQLException expected) {
+            if (!"Expected insert failure".equals(expected.getMessage())) throw expected;
+        }
+        if (!previous.equals(storage.getDebeziumStorageStatusQuery(props, admin))) {
+            throw new AssertionError("Failed update lost the previous checkpoint");
+        }
+        operations.updateDebeziumStorageStatus(admin, CONFIG, props, "bin.0002", "45", null);
+        syncTables(a, b);
+        var second = stateSettings(SECOND);
+        try (Connection replica = DebeziumJdbcStorageOperations.openOffsetConnection(second)) {
+            var parser = new JSONParser();
+            var result = (JSONArray) parser.parse(operations.getDebeziumStorageStatus(replica, CONFIG, second));
+            var entry = (JSONObject) result.get(3);
+            var value = (JSONObject) parser.parse((String) entry.get("offset_val"));
+            if (!"bin.0002".equals(value.get("file")) || !"45".equals(value.get("pos").toString())
+                    || operations.getLatestRecordTimestamp(replica, second) <= 0) {
+                throw new AssertionError("Second replica did not return the latest scoped checkpoint");
+            }
+        }
+        operations.deleteOffsets(admin, props);
+        operations.deleteSchemaHistory(admin, CONFIG, props);
+        syncTables(a, b);
+        expect(b, "SELECT count() FROM " + DB + ".offsets_log FINAL", 1);
+        expect(b, "SELECT count() FROM " + DB + ".history_log FINAL", 0);
+        if (storage.getDebeziumStorageStatusQuery(props, admin) != null) {
+            throw new AssertionError("Delete did not target the selected connector");
+        }
+        System.out.println("Verified per-connector offset updates, failure recovery and scoped deletion");
+    }
+
+    private static void checkPoolReload() throws Exception {
+        var settings = new Properties();
+        settings.setProperty("metrics.enable", "false");
+        settings.setProperty("skip_replica_start", "true");
+        var config = new ClickHouseSinkConnectorConfig(Map.of("connection.pool.max.size", "1"));
+        for (int port : List.of(FIRST, SECOND)) {
+            ClickHouseDebeziumEmbeddedApplication.start(null, settings, false);
+            try (var conn = BaseDbWriter.createConnection(url(port, DB), BaseDbWriter.DATABASE_CLIENT_NAME,
+                    USER, PASSWORD, DB, config)) {
+                if (conn == null || HikariDbSource.getInstance(DB) == null) {
+                    throw new AssertionError("Failed to open a pool for the test database");
+                }
+                try (var statement = conn.createStatement()) {
+                    expect(statement, "SELECT count() FROM keyless", 2);
+                }
+            } finally {
+                ClickHouseDebeziumEmbeddedApplication.stop();
+            }
+            if (HikariDbSource.getInstance(DB) != null) {
+                throw new AssertionError("Old connection pool survived stop");
+            }
+        }
+        System.out.println("Verified pool cleanup when switching local replicas");
     }
 
     public static void main(String[] args) throws Exception {
@@ -138,18 +231,18 @@ class ReplicatedClickHouseCheck {
                         Statement stmt = reader.createStatement()) {
                     dataTables(writer);
                     stateTables(FIRST, true);
-                    b.execute("SYSTEM SYNC DATABASE REPLICA " + DB);
-                    for (var table : List.of("keyed", "keyless", "business", "kafka_offsets", "offsets_log", "history_log")) {
-                        b.execute("SYSTEM SYNC REPLICA " + DB + "." + table);
-                    }
+                    syncTables(a, b);
                     expect(stmt, "SELECT count() FROM keyed FINAL WHERE id=1 AND _version=2 AND is_deleted=0", 1);
                     expect(stmt, "SELECT count() FROM keyless WHERE id=3", 2);
                     expect(stmt, "SELECT count() FROM business FINAL WHERE toString(closing_time)='17:00:00'", 1);
                     expect(stmt, "SELECT max(_offset) FROM kafka_offsets", 71);
                     stateTables(SECOND, false);
+                    checkManagement(first, a, b);
+                    checkPoolReload();
                     for (var node : List.of(a, b)) {
                         expect(node, "SELECT count() FROM system.replicas WHERE database='" + DB +
-                                "' AND total_replicas=2 AND active_replicas=2 AND NOT is_readonly AND NOT is_session_expired", 6);
+                                "' AND total_replicas=2 AND active_replicas=2 AND NOT is_readonly AND NOT is_session_expired" +
+                                " AND queue_size=0 AND (log_max_index=0 OR log_pointer>log_max_index)", 6);
                     }
                     System.out.println("Verified two active replicas for all six data and state tables");
                 } finally {

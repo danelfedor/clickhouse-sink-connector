@@ -2,21 +2,18 @@ package com.altinity.clickhouse.debezium.embedded.cdc;
 
 public class ReplicationStatusSingleton {
 
-    private static ReplicationStatusSingleton instance;
+    private static final ReplicationStatusSingleton INSTANCE = new ReplicationStatusSingleton();
 
-    private ReplicationStatus status;
+    private volatile ReplicationStatus status;
 
     private ReplicationStatusSingleton() {
         this.status = new ReplicationStatus();
     }
 
     public static ReplicationStatusSingleton getInstance() {
-
-        if (instance == null) {
-            instance = new ReplicationStatusSingleton();
-        }
-        return instance;
+        return INSTANCE;
     }
+
     public void setReplicationLag(long replicationLag) {
         this.status.setReplicationLag(replicationLag);
     }

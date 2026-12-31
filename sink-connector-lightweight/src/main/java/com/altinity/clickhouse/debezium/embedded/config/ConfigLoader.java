@@ -31,7 +31,7 @@ public class ConfigLoader {
                 if (value instanceof Boolean || value instanceof Number) {
                     props.setProperty(key, value.toString());
                 } else if (value instanceof String text) {
-                    props.setProperty(key, text.replace("\"", ""));
+                    props.setProperty(key, text);
                 } else {
                     throw new IllegalArgumentException("Expected a scalar value for " + key);
                 }

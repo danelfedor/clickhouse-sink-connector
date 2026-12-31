@@ -1,17 +1,18 @@
 package com.altinity.clickhouse.debezium.embedded.cdc;
 
-import com.altinity.clickhouse.sink.connector.db.DBMetadata;
-import com.clickhouse.logging.Logger;
-import com.clickhouse.logging.LoggerFactory;
 import io.debezium.storage.jdbc.offset.JdbcOffsetBackingStoreConfig;
 import org.json.simple.JSONObject;
+import org.json.simple.JSONArray;
 import org.json.simple.parser.JSONParser;
 import org.json.simple.parser.ParseException;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 
@@ -34,80 +35,82 @@ public class DebeziumOffsetStorage {
     public static final String SOURCE_PASSWORD = "source_password";
 
 
-    private static final Logger log = LoggerFactory.getLogger(DebeziumOffsetStorage.class);
-
     public String getOffsetKey(Properties props) {
-        String connectorName = props.getProperty("name");
-        return String.format("[\"%s\",{\"server\":\"embeddedconnector\"}]", connectorName);
-
-    }
-    public void deleteOffsetStorageRow(String offsetKey,
-                                       Properties props,
-                                       Connection connection) throws SQLException {
-
-        // String databaseName = p
-        String tableName = props.getProperty(JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX +
-                JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
-
-        // String connectorName = config.getString("connector.name");
-        String debeziumStorageStatusQuery = String.format("delete from %s where offset_key='%s'" ,
-                tableName, offsetKey);
-        DBMetadata dbMetadata = new DBMetadata();
-        dbMetadata.executeSystemQuery(connection, debeziumStorageStatusQuery);
+        String name = props.getProperty("name", "engine");
+        String server = props.getProperty("topic.prefix", "embeddedconnector");
+        return JSONArray.toJSONString(List.of(name, Map.of("server", server)));
     }
 
-    /**
-     * Function to truncate the schema history table
-     * @param offsetKey
-     * @param writer
-     * @throws SQLException
-     */
-    public void deleteSchemaHistoryTable(String offsetKey,
-                                         String tableName,
-                                         Connection connection) throws SQLException {
-
-
-        String debeziumStorageStatusQuery = String.format("delete from `%s` where JSONExtractRaw(JSONExtractRaw(history_data,'source'), 'server')='%s'" , tableName, offsetKey);
-        log.info("Deleting schema history table query: " + debeziumStorageStatusQuery);
-        DBMetadata dbMetadata = new DBMetadata();
-        dbMetadata.executeSystemQuery(connection, debeziumStorageStatusQuery);
-    }
-    /**
-     * Function to get the latest timestamp of the record in the table
-     * @param props
-     * @param writer
-     * @return
-     * @throws SQLException
-     */
-    public String getDebeziumLatestRecordTimestamp(Properties props, Connection connection) throws SQLException {
-        String tableName = props.getProperty(JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX +
-                JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
-
-        String debeziumLatestRecordTimestampQuery = String.format("select max(record_insert_ts) from %s" , tableName);
-        DBMetadata dbMetadata = new DBMetadata();
-        return dbMetadata.executeSystemQuery(connection, debeziumLatestRecordTimestampQuery);
-
+    static String quotedTable(String name) {
+        String[] parts = name.split("\\.", -1);
+        if (parts.length > 2) {
+            throw new IllegalArgumentException("Expected table or database.table");
+        }
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].isBlank()) {
+                throw new IllegalArgumentException("Empty JDBC storage identifier");
+            }
+            parts[i] = "`" + parts[i].replace("`", "``") + "`";
+        }
+        return String.join(".", parts);
     }
 
-    public String getDebeziumStorageStatusQuery(
-                                                Properties props, Connection connection) throws SQLException {
-        String tableName = props.getProperty(JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX +
-                JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
-
-        String offsetKey = getOffsetKey(props);
-        // String connectorName = config.getString("connector.name");
-        String debeziumStorageStatusQuery = String.format("select offset_val from %s where offset_key='%s'" , tableName, offsetKey);
-        DBMetadata dbMetadata = new DBMetadata();
-        return dbMetadata.executeSystemQuery(connection, debeziumStorageStatusQuery);
+    private String readTable(Properties props, Connection connection) throws SQLException {
+        String name = ReplicatedJdbcStorage.OFFSET.tableName(props);
+        int dot = name.lastIndexOf('.');
+        String database = dot < 0 ? connection.getSchema() : name.substring(0, dot);
+        // KeeperMap and plain MergeTree cannot use FINAL. Inspect the table that will be read.
+        try (PreparedStatement stmt = connection.prepareStatement(
+                "SELECT engine FROM system.tables WHERE database = ? AND name = ?")) {
+            stmt.setString(1, database);
+            stmt.setString(2, name.substring(dot + 1));
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (!rs.next()) {
+                    throw new SQLException("JDBC offset table does not exist: " + name);
+                }
+                return quotedTable(name) + (rs.getString(1).endsWith("ReplacingMergeTree") ? " FINAL" : "");
+            }
+        }
     }
 
-    /**
-     *  {"transaction_id":null,"ts_sec":1687278006,"file":"mysql-bin.000003","pos":1156385,"gtids":"30fd82c7-0f86-11ee-9e3b-0242c0a86002:1-2442","row":1,"server_id":266,"event":2}
-     *
-     * @param record
-     * @return
-     * @throws ParseException
-     */
+    // Filter by the connector namespace and server, retaining additional partition fields for status queries.
+    PreparedStatement latestStatus(Properties props, Connection connection) throws SQLException {
+        String sql = "SELECT * FROM " + readTable(props, connection)
+                + " WHERE JSONExtractString(offset_key, 1) = ? AND JSONExtractString(offset_key, 2, 'server') = ?"
+                + " ORDER BY record_insert_ts DESC, record_insert_seq DESC LIMIT 1";
+        PreparedStatement stmt = connection.prepareStatement(sql);
+        stmt.setString(1, props.getProperty("name", "engine"));
+        stmt.setString(2, props.getProperty("topic.prefix", "embeddedconnector"));
+        return stmt;
+    }
+
+    public void deleteOffsetStorageRow(String offsetKey, Properties props, Connection connection) throws SQLException {
+        String table = quotedTable(ReplicatedJdbcStorage.OFFSET.tableName(props));
+        try (PreparedStatement statement = connection.prepareStatement("DELETE FROM " + table + " WHERE offset_key = ?")) {
+            statement.setString(1, offsetKey);
+            statement.executeUpdate();
+        }
+    }
+
+    public void deleteSchemaHistoryTable(String topicPrefix, String tableName, Connection connection) throws SQLException {
+        String sql = "DELETE FROM " + quotedTable(tableName) + " WHERE JSONExtractString(history_data, 'source', 'server') = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, topicPrefix);
+            statement.executeUpdate();
+        }
+    }
+
+    public String getDebeziumStorageStatusQuery(Properties props, Connection connection) throws SQLException {
+        String sql = "SELECT offset_val FROM " + readTable(props, connection)
+                + " WHERE offset_key = ? ORDER BY record_insert_ts DESC, record_insert_seq DESC LIMIT 1";
+        try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+            stmt.setString(1, getOffsetKey(props));
+            try (ResultSet rs = stmt.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
     public String updateBinLogInformation(String record, String binLogFile, String binLogPosition, String gtids) throws ParseException {
         JSONObject jsonObject = new JSONObject();
         if(record != null && !record.isEmpty()) {
@@ -132,32 +135,16 @@ public class DebeziumOffsetStorage {
         return jsonObject.toJSONString();
     }
 
-    /**
-     *  ┌─id───────────────────────────────────┬─offset_key────────────────────────────────────┬─offset_val──────────────────────────────────────────────────────────────────────────────────────────────────────────────┬────record_insert_ts─┬─record_insert_seq─┐
-     * │ 03750062-c862-48c5-9f37-451c0d33511b │ ["\"engine\"",{"server":"embeddedconnector"}] │ {"transaction_id":null,"lsn_proc":27485360,"messageType":"UPDATE","lsn":27485360,"txId":743,"ts_usec":1687876724804733} │ 2023-06-27 14:38:45 │                 1 │
-     * └──────────────────────────────────────┴───────────────────────────────────────────────┴─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────┴───────────────────┘
-     *
-     * @param record
-     * @return
-     * @throws ParseException
-     */
     public String updateLsnInformation(String record, String lsn) throws ParseException {
-
-        Long lsnLong;
-        // If lsn is a string 1/AF00, extract the hex number after slash.
-        if(lsn.contains("/")) {
-            lsn = lsn.split("/")[1];
-            // convert lsn from hex to long.
-            lsnLong = Long.parseLong(lsn, 16);
+        long lsnLong;
+        if (lsn != null && lsn.matches("[0-9a-fA-F]{1,8}/[0-9a-fA-F]{1,8}")) {
+            String[] parts = lsn.split("/");
+            lsnLong = (Long.parseLong(parts[0], 16) << 32) | Long.parseLong(parts[1], 16);
         } else {
-            // convert to long.
             lsnLong = Long.parseLong(lsn);
         }
-        JSONObject jsonObject = new JSONObject();
-        if(record != null || !record.isEmpty()) {
-            jsonObject = (JSONObject) new JSONParser().parse(record);
-        }
-
+        JSONObject jsonObject = record == null || record.isBlank()
+                ? new JSONObject() : (JSONObject) new JSONParser().parse(record);
 
         jsonObject.put(LSN_PROCESSED, lsnLong);
         jsonObject.put(LSN, lsnLong);
@@ -168,7 +155,7 @@ public class DebeziumOffsetStorage {
     public void updateDebeziumStorageRow(Connection connection, String tableName, String offsetKey, String offsetVal,
                                          long currentTs) throws SQLException {
 
-        try(PreparedStatement sql = connection.prepareStatement(String.format(JdbcOffsetBackingStoreConfig.DEFAULT_TABLE_INSERT, tableName))) {
+        try(PreparedStatement sql = connection.prepareStatement(String.format(JdbcOffsetBackingStoreConfig.DEFAULT_TABLE_INSERT, quotedTable(tableName)))) {
 
             sql.setString(1, UUID.randomUUID().toString());
             sql.setString(2, offsetKey);

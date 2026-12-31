@@ -2,17 +2,17 @@ package com.altinity.clickhouse.debezium.embedded.cdc;
 
 public class ReplicationStatus {
 
-    private long replicationLag = 0;
+    private volatile long replicationLag = 0;
 
-    private long lastRecordTimestamp = -1;
+    private volatile long lastRecordTimestamp = -1;
 
-    private boolean isReplicationRunning = false;
+    private volatile boolean isReplicationRunning = false;
 
-    private String binLogFile = "";
+    private volatile String binLogFile = "";
 
-    private String binLogPosition = "";
+    private volatile String binLogPosition = "";
 
-    private String gtid = "";
+    private volatile String gtid = "";
 
     public long getReplicationLag() {
         return this.replicationLag;

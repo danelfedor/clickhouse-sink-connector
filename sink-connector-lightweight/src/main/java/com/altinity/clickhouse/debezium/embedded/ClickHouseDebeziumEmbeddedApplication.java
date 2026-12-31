@@ -24,9 +24,7 @@ import java.util.Properties;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;
-
-import static com.altinity.clickhouse.sink.connector.db.BaseDbWriter.SYSTEM_DB;
+import java.util.concurrent.CompletionException;
 
 public class ClickHouseDebeziumEmbeddedApplication {
 
@@ -34,9 +32,11 @@ public class ClickHouseDebeziumEmbeddedApplication {
 
     private static ClickHouseDebeziumEmbeddedApplication embeddedApplication;
 
-    private static DebeziumChangeEventCapture debeziumChangeEventCapture;
+    private static volatile DebeziumChangeEventCapture debeziumChangeEventCapture;
 
-    private static Properties userProperties = new Properties();
+    // Guarded by the application lock. An automatic retry must respect a manual stop.
+    private static boolean replicationRequested;
+    private static final Properties userProperties = new Properties();
 
     private static Injector injector;
 
@@ -80,7 +80,7 @@ public class ClickHouseDebeziumEmbeddedApplication {
 
             try {
                 configurationFile = args[0];
-                embeddedApplication.loadPropertiesFile(configurationFile);
+                props = loadPropertiesFile(configurationFile);
             } catch(Exception e) {
                 log.error("Error parsing configuration file, USAGE: java -jar <jar_file> <yaml_config_file>: \n" + e.toString());
                 System.exit(-1);
@@ -121,55 +121,87 @@ public class ClickHouseDebeziumEmbeddedApplication {
      * @param filePath user provided file path
      * @throws Exception
      */
-    private static void loadPropertiesFile(String filePath) throws Exception {
-        props.clear();
-        Properties defaultProperties = PropertiesHelper.getProperties("config.properties");
-        props.putAll(defaultProperties);
-        Properties fileProps = new ConfigLoader().loadFromFile(filePath);
-        props.putAll(fileProps);
-
+    private static Properties loadPropertiesFile(String filePath) throws Exception {
+        Properties settings = PropertiesHelper.getProperties("config.properties");
+        settings.putAll(new ConfigLoader().loadFromFile(filePath));
+        return settings;
     }
 
-    /**
-     * Force start replication from REST API.l
-     * @param injector
-     * @param props
-     * @return
-     * @throws InterruptedException
-     */
-    public static CompletableFuture<String> startDebeziumEventLoop(Injector injector, Properties props) throws InterruptedException {
-        CompletableFuture<String> cf = new CompletableFuture<>();
-
-        Executors.newCachedThreadPool().submit(() -> {
-            debeziumChangeEventCapture.stop();
-
-            Thread.sleep(500);
-            // embeddedApplication = new ClickHouseDebeziumEmbeddedApplication();
-            embeddedApplication.start(injector.getInstance(DebeziumRecordParserService.class), props, true);
-            return null;
+    /** Complete only after synchronous startup checks, including storage validation, have succeeded. */
+    public static CompletableFuture<String> startDebeziumEventLoop(Injector injector, Properties props) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                synchronized (ClickHouseDebeziumEmbeddedApplication.class) {
+                    stop();
+                    start(injector.getInstance(DebeziumRecordParserService.class), props, true);
+                }
+                return "Replication startup accepted";
+            } catch (Exception failure) {
+                throw new CompletionException(failure);
+            }
         });
-
-        return cf;
     }
 
-
-    public static void start(DebeziumRecordParserService recordParserService,
-                             Properties props, boolean forceStart) throws Exception {
-
-        if(forceStart == true) {
-            // Reload the configuration file.
-            log.info(String.format("******* Reloading configuration file (%s) from disk ******", configurationFile));
-            loadPropertiesFile(configurationFile);
+    public static synchronized void start(DebeziumRecordParserService recordParserService,
+                                          Properties props, boolean forceStart) throws Exception {
+        Properties settings = forceStart && configurationFile != null
+                ? loadPropertiesFile(configurationFile) : (Properties) props.clone();
+        if (forceStart) {
+            settings.putAll(userProperties);
         }
-        debeziumChangeEventCapture = new DebeziumChangeEventCapture();
-        debeziumChangeEventCapture.setup(props, recordParserService, forceStart);
+        var capture = new DebeziumChangeEventCapture();
+        try {
+            capture.setup(settings, recordParserService, forceStart);
+        } catch (Exception failure) {
+            HikariDbSource.close();
+            throw failure;
+        }
+        synchronized (props) {
+            props.clear();
+            props.putAll(settings);
+        }
+        debeziumChangeEventCapture = capture;
+        replicationRequested = capture.hasEngine();
     }
 
-    public static void stop() throws IOException {
-        debeziumChangeEventCapture.stop();
+    public static synchronized boolean isReplicationRequested() {
+        return replicationRequested;
+    }
 
-        //Stop Rest API
-        //DebeziumEmbeddedRestApi.stop();
+    public static synchronized void stop() throws IOException {
+        stopCapture();
+        replicationRequested = false;
+    }
+
+    private static void stopCapture() throws IOException {
+        if (debeziumChangeEventCapture != null) {
+            debeziumChangeEventCapture.stop();
+            debeziumChangeEventCapture = null;
+            // Pools are indexed by database name. A reload can change the endpoint or credentials.
+            HikariDbSource.close();
+            ReplicationStatusSingleton.getInstance().setLastRecordTimestamp(-1);
+        }
+    }
+
+    static synchronized void checkEventLoop(Properties settings, long timeoutSeconds) throws Exception {
+        if (!replicationRequested) {
+            return;
+        }
+        if (debeziumChangeEventCapture != null) {
+            long lastRecord = ReplicationStatusSingleton.getInstance().getLastRecordTimestamp();
+            if (lastRecord == -1) {
+                try (Connection conn = DebeziumJdbcStorageOperations.openOffsetConnection(settings)) {
+                    lastRecord = new DebeziumJdbcStorageOperations().getLatestRecordTimestamp(conn, settings);
+                }
+            }
+            if (lastRecord == -1 || (System.currentTimeMillis() - lastRecord) / 1000 < timeoutSeconds) {
+                return;
+            }
+            log.info("No records within {} seconds, restarting replication", timeoutSeconds);
+            stopCapture();
+        }
+        // Keep the request set if validation fails, so the next interval retries startup.
+        start(injector.getInstance(DebeziumRecordParserService.class), settings, true);
     }
 
     /**
@@ -192,37 +224,11 @@ public class ClickHouseDebeziumEmbeddedApplication {
                 @Override
                 public void run() {
                     Thread.currentThread().setName("Sink connector Monitoring thread");
-                    if (debeziumChangeEventCapture == null) {
-                        return;
-                    }
                     try {
-                        long lastRecordTimestamp = ReplicationStatusSingleton.getInstance().getLastRecordTimestamp();
-                        if(lastRecordTimestamp == -1) {
-                            // Check the last record timestamp from the table.
-                            DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
-                            Connection conn = HikariDbSource.getInstance(SYSTEM_DB).getConnection();
-                            long storedOffsetsInTable = debeziumJdbcStorageOperations.getLatestRecordTimestamp(conn, props);
-                            conn.close();
-                            if(storedOffsetsInTable == -1) {
-                                lastRecordTimestamp = storedOffsetsInTable;
-                            }
-                        }
-                        // calculate delta.
-                        long deltaInSecs = (System.currentTimeMillis() - lastRecordTimestamp) / 1000;
-                        log.info("Last Record Timestamp: " + lastRecordTimestamp + " Delta: " + deltaInSecs + " Restart Event Loop Timeout: " + restartEventLoopTimeout);
-                        if (deltaInSecs < restartEventLoopTimeout) {
-                            return;
-                        }
-                        log.info("******* Restarting Event Loop ********");
-                        debeziumChangeEventCapture.stop();
-                        Thread.sleep(3000);
-                        start(injector.getInstance(DebeziumRecordParserService.class), props, true);
-                    } catch (IOException e) {
-                        log.error("**** ERROR: Restarting Event Loop ****", e);
-                        throw new RuntimeException(e);
+                        checkEventLoop(props, restartEventLoopTimeout);
                     } catch (Exception e) {
-                        log.error("**** ERROR: Restarting Event Loop ****", e);
-                        throw new RuntimeException(e);
+                        // Throwing from a TimerTask permanently stops the monitoring thread.
+                        log.error("Failed to check replication status, retrying on the next interval", e);
                     }
 
                 }

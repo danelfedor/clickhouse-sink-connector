@@ -80,13 +80,37 @@ class ReplicatedJdbcStorageTest {
     @Test
     void refusesAtomicDatabasesAndExistingLocalTables() {
         for (ReplicatedJdbcStorage store : ReplicatedJdbcStorage.values()) {
-            assertThrows(IllegalStateException.class, () -> store.checkEngines("meta", "state", null, null));
-            assertThrows(IllegalStateException.class, () -> store.checkEngines("meta", "state", "Atomic", "ReplicatedMergeTree"));
-            assertThrows(IllegalStateException.class, () -> store.checkEngines("meta", "state", "Replicated", "ReplacingMergeTree"));
-            store.checkEngines("meta", "state", "Replicated", null);
-            store.checkEngines("meta", "state", "Replicated", "ReplicatedReplacingMergeTree");
-            store.checkEngines("meta", "state", "Replicated", "KeeperMap");
+            assertThrows(IllegalStateException.class, () -> store.checkEngines(props, "meta", "state", null, null));
+            assertThrows(IllegalStateException.class, () -> store.checkEngines(props, "meta", "state", "Atomic", "ReplicatedMergeTree"));
+            assertThrows(IllegalStateException.class, () -> store.checkEngines(props, "meta", "state", "Replicated", "ReplacingMergeTree"));
+            store.checkEngines(props, "meta", "state", "Replicated", null);
+            store.checkEngines(props, "meta", "state", "Replicated", "ReplicatedReplacingMergeTree");
+            for (String incompatible : new String[]{"KeeperMap", "ReplicatedMergeTree", "ReplicatedSummingMergeTree"}) {
+                var error = assertThrows(IllegalStateException.class, () ->
+                        store.checkEngines(props, "meta", "state", "Replicated", incompatible));
+                assertTrue(error.getMessage().contains("ReplicatedReplacingMergeTree"));
+                assertTrue(error.getMessage().contains(incompatible));
+            }
         }
+    }
+
+    @Test
+    void existingStorageMustMatchCustomEngineAndPreserveRecoveryQueriesOnRestart() {
+        props.setProperty(OFFSET + "ddl", "CREATE TABLE %s (id String) ENGINE=KeeperMap('/offsets') PRIMARY KEY id");
+        props.setProperty(OFFSET + "select", "SELECT * FROM %s");
+        props.setProperty(HISTORY + "ddl", "CREATE TABLE %s (id String) ENGINE=MergeTree ORDER BY id");
+        props.setProperty(HISTORY + "select", "SELECT * FROM %s ORDER BY id");
+        configureStorage(props, true);
+        Properties first = (Properties) props.clone();
+        configureStorage(props, true);
+        assertEquals(first, props);
+        assertEquals("SELECT 1", props.getProperty(OFFSET + "delete"));
+        assertEquals("SELECT * FROM %s", props.getProperty(OFFSET + "select"));
+        assertEquals("SELECT * FROM %s ORDER BY id", props.getProperty(HISTORY + "select"));
+        ReplicatedJdbcStorage.OFFSET.checkEngines(props, "meta", "offsets", "Replicated", "KeeperMap");
+        ReplicatedJdbcStorage.HISTORY.checkEngines(props, "meta", "history", "Replicated", "ReplicatedMergeTree");
+        assertThrows(IllegalStateException.class, () -> ReplicatedJdbcStorage.OFFSET.checkEngines(
+                props, "meta", "offsets", "Replicated", "ReplicatedReplacingMergeTree"));
     }
 
     @Test

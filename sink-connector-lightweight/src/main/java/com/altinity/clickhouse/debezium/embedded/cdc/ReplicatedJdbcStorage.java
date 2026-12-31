@@ -64,19 +64,30 @@ enum ReplicatedJdbcStorage {
                 && (url.startsWith("jdbc:clickhouse:") || url.startsWith("jdbc:ch:"));
     }
 
+    private static String maskQuoted(String ddl) {
+        return QUOTED.matcher(ddl).replaceAll(match -> " ".repeat(match.group().length()));
+    }
+
+    private Matcher engineClause(String maskedSql) {
+        Matcher match = ENGINE.matcher(maskedSql);
+        if (!match.find()) {
+            throw new IllegalArgumentException("Replicated storage requires an explicit ClickHouse ENGINE in " + table + "ddl");
+        }
+        return match;
+    }
+
     void configure(Properties props) {
         if (!usesClickHouse(props)) {
             return;
         }
         String ddlKey = table + "ddl";
         String ddl = props.getProperty(ddlKey, defaultDdl);
-        String sql = QUOTED.matcher(ddl).replaceAll(match -> " ".repeat(match.group().length()));
-        Matcher match = ENGINE.matcher(sql);
-        if (!match.find()) {
-            throw new IllegalArgumentException("Replicated storage requires an explicit ClickHouse ENGINE in " + ddlKey);
-        }
+        String sql = maskQuoted(ddl);
+        Matcher match = engineClause(sql);
         String engine = match.group(1);
         if (engine.equalsIgnoreCase("KeeperMap")) {
+            // KeeperMap overwrites by primary key. The JDBC default would delete every checkpoint.
+            configureOffsetCleanup(props);
             return;
         }
 
@@ -103,10 +114,25 @@ enum ReplicatedJdbcStorage {
         if (family.equalsIgnoreCase("ReplacingMergeTree") && props.getProperty(table + "select") == null) {
             props.setProperty(table + "select", defaultSelect);
         }
+        configureOffsetCleanup(props);
+    }
+
+    private void configureOffsetCleanup(Properties props) {
         if (this == OFFSET && props.getProperty(table + "delete") == null) {
-            // On ReplacingMergeTree the latest row per key wins. Avoid a DELETE between checkpoints.
             props.setProperty(table + "delete", "SELECT 1");
         }
+    }
+
+    String tableName(Properties props) {
+        return props.getProperty(table + "name", defaultName);
+    }
+
+    Connection connect(Properties props) throws SQLException {
+        if (!usesClickHouse(props)) {
+            throw new SQLException("ClickHouse JDBC storage is not configured for " + storage);
+        }
+        return DriverManager.getConnection(props.getProperty(jdbc + "url").trim(),
+                props.getProperty(jdbc + "user"), props.getProperty(jdbc + "password"));
     }
 
     void validate(Properties props) throws SQLException {
@@ -114,26 +140,32 @@ enum ReplicatedJdbcStorage {
             return;
         }
         // The JDBC store may point to a different endpoint or use different credentials than the sink.
-        try (Connection conn = DriverManager.getConnection(props.getProperty(jdbc + "url"),
-                props.getProperty(jdbc + "user"), props.getProperty(jdbc + "password"))) {
-            String name = props.getProperty(table + "name", defaultName);
+        try (Connection conn = connect(props)) {
+            String name = tableName(props);
             int dot = name.lastIndexOf('.');
             String database = dot < 0 ? conn.getSchema() : name.substring(0, dot);
             String tableName = name.substring(dot + 1);
             String dbEngine = readEngine(conn, "SELECT engine FROM system.databases WHERE name = ?", database);
             String tableEngine = readEngine(conn, "SELECT engine FROM system.tables WHERE database = ? AND name = ?",
                     database, tableName);
-            checkEngines(database, tableName, dbEngine, tableEngine);
+            checkEngines(props, database, tableName, dbEngine, tableEngine);
         }
     }
 
-    void checkEngines(String database, String tableName, String dbEngine, String tableEngine) {
+    void checkEngines(Properties props, String database, String tableName, String dbEngine, String tableEngine) {
         if (!"Replicated".equals(dbEngine)) {
             throw new IllegalStateException("Pre-create a Replicated database for " + storage + ": " + database);
         }
-        if (tableEngine != null && !tableEngine.startsWith("Replicated") && !"KeeperMap".equals(tableEngine)) {
-            throw new IllegalStateException("Migrate " + database + "." + tableName
-                    + " to a replicated engine before starting " + storage + " (found " + tableEngine + ")");
+        // Debezium skips CREATE for an existing table. A different engine may not support
+        // the template's recovery query (in particular FINAL) or its key replacement rules.
+        String expected = engineClause(maskQuoted(props.getProperty(table + "ddl", defaultDdl))).group(1);
+        if (!expected.equalsIgnoreCase("KeeperMap") && !expected.regionMatches(true, 0, "Replicated", 0, "Replicated".length())) {
+            expected = "Replicated" + expected;
+        }
+        if (tableEngine != null && !expected.equalsIgnoreCase(tableEngine)) {
+            throw new IllegalStateException("Storage engine mismatch for " + database + "." + tableName
+                    + ": " + table + "ddl requires " + expected + ", found " + tableEngine
+                    + ". Migrate the table or configure a matching replicated DDL and recovery query.");
         }
     }
 

@@ -141,7 +141,7 @@ func main() {
 		// Restart
 		{
 			Name:  RESTART_REPLICATION,
-			Usage: "Restart the replication, this was also reload the configuration file from disk",
+			Usage: "Restart replication and reload the configuration file if supplied",
 			Action: func(c *cli.Context) error {
 				log.Println("***** Restarting replication..... *****")
 				var serverUrl = getServerUrl(RESTART_REPLICATION, c)
@@ -150,7 +150,7 @@ func main() {
 					return err
 				}
 				log.Println(resp)
-				log.Println("***** Replication restarted successfully and configuration file reloaded from disk *****")
+				log.Println("Run show_replica_status to check whether replication is running.")
 				return nil
 			},
 		},

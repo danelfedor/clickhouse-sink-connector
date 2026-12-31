@@ -7,10 +7,9 @@ import com.altinity.clickhouse.debezium.embedded.cdc.ReplicationStatusSingleton;
 import com.altinity.clickhouse.debezium.embedded.common.PropertiesHelper;
 import com.altinity.clickhouse.debezium.embedded.config.SinkConnectorLightWeightConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
-import com.altinity.clickhouse.sink.connector.db.HikariDbSource;
 import com.google.inject.Injector;
-import com.zaxxer.hikari.HikariDataSource;
 import io.javalin.Javalin;
+import io.javalin.http.Handler;
 import io.javalin.http.HttpStatus;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -19,10 +18,8 @@ import org.json.simple.parser.JSONParser;
 
 import java.sql.Connection;
 import java.util.Properties;
-import java.util.concurrent.CompletableFuture;
 
 import static com.altinity.clickhouse.debezium.embedded.cdc.DebeziumOffsetStorage.*;
-import static com.altinity.clickhouse.sink.connector.db.BaseDbWriter.SYSTEM_DB;
 
 public class DebeziumEmbeddedRestApi {
 
@@ -37,65 +34,33 @@ public class DebeziumEmbeddedRestApi {
             cliPort = "7000";
         }
 
-        app = Javalin.create().start(Integer.parseInt(cliPort));
-        app.get("/", ctx -> {
-            ctx.result("Hello World");
-        });
-        app.get("/stop", ctx -> {
-            ClickHouseDebeziumEmbeddedApplication.stop();
-        });
-        Properties finalProps1 = props;
+        app = createRestApi(props, injector, userProperties).start(Integer.parseInt(cliPort));
+    }
+
+    static Javalin createRestApi(Properties props, Injector injector, Properties userProperties) {
+        Javalin app = Javalin.create();
+        app.get("/", ctx -> ctx.result("Hello World"));
+        app.get("/stop", ctx -> ClickHouseDebeziumEmbeddedApplication.stop());
         app.get("/status", ctx -> {
-            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(finalProps1));
-            String response = "";
-
-            try {
-                DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
-                HikariDataSource  ds = HikariDbSource.getInstance(SYSTEM_DB);
-                Connection connection = ds.getConnection();
-                response = debeziumJdbcStorageOperations.getDebeziumStorageStatus(connection, config, finalProps1);
-                connection.close();
-
+            Properties snapshot = (Properties) props.clone();
+            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(snapshot));
+            try (Connection connection = DebeziumJdbcStorageOperations.openOffsetConnection(snapshot)) {
+                ctx.result(new DebeziumJdbcStorageOperations().getDebeziumStorageStatus(connection, config, snapshot));
             } catch (Exception e) {
                 log.error("Client - Error getting status", e);
-                // Create JSON response
-                JSONObject jsonObject = new JSONObject();
-                jsonObject.put("error", e.toString());
-                response = jsonObject.toJSONString();
-                ctx.result(response);
-                ctx.status(HttpStatus.INTERNAL_SERVER_ERROR);
-                return;
+                JSONObject error = new JSONObject();
+                error.put("error", "Cannot read replication status");
+                ctx.status(HttpStatus.INTERNAL_SERVER_ERROR).result(error.toJSONString());
             }
-            ctx.result(response);
-
         });
 
-        //Delete offsets
-        app.delete("/offsets", ctx -> {
-            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(finalProps1));
-            String response = "";
-
-            try {
-                DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
-                HikariDataSource  ds = HikariDbSource.getInstance(SYSTEM_DB);
-                Connection connection = ds.getConnection();
-                debeziumJdbcStorageOperations.deleteOffsets(connection,finalProps1);
-                connection.close();
-            } catch (Exception e) {
-                log.error("Client - Error deleting offsets", e);
-                ctx.result(e.toString());
-                ctx.status(HttpStatus.INTERNAL_SERVER_ERROR);
-                return;
+        app.delete("/offsets", whileStopped(ctx -> {
+            try (Connection connection = DebeziumJdbcStorageOperations.openOffsetConnection(props)) {
+                new DebeziumJdbcStorageOperations().deleteOffsets(connection, props);
             }
-            ctx.result(response);
+        }));
 
-        });
-
-        app.post("/binlog", ctx -> {
-            if(ReplicationStatusSingleton.getInstance().isReplicationRunning()) {
-                ctx.status(HttpStatus.BAD_REQUEST);
-                return;
-            }
+        app.post("/binlog", whileStopped(ctx -> {
             String body = ctx.body();
             JSONObject jsonObject = (JSONObject) new JSONParser().parse(body);
             String binlogFile = (String) jsonObject.get(BINLOG_FILE);
@@ -107,89 +72,87 @@ public class DebeziumEmbeddedRestApi {
             String sourceUser = (String) jsonObject.get(SOURCE_USER);
             String sourcePassword = (String) jsonObject.get(SOURCE_PASSWORD);
 
-            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(finalProps1));
+            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(props));
 
+            Properties changes = new Properties();
             if(sourceHost != null && !sourceHost.isEmpty()) {
-                userProperties.setProperty("database.hostname", sourceHost);
+                changes.setProperty("database.hostname", sourceHost);
             }
 
             if(sourcePort != null && !sourcePort.isEmpty()) {
-                userProperties.setProperty("database.port", sourcePort);
+                changes.setProperty("database.port", sourcePort);
             }
 
             if(sourceUser != null && !sourceUser.isEmpty()) {
-                userProperties.setProperty("database.user", sourceUser);
+                changes.setProperty("database.user", sourceUser);
             }
 
             if(sourcePassword != null && !sourcePassword.isEmpty()) {
-                userProperties.setProperty("database.password", sourcePassword);
-            }
-
-            if(userProperties.size() > 0) {
-                log.info("Overridden property names: {}", userProperties.stringPropertyNames());
+                changes.setProperty("database.password", sourcePassword);
             }
 
             DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
-            HikariDataSource  ds = HikariDbSource.getInstance(SYSTEM_DB);
-            try (Connection connection = ds.getConnection()) {
-                debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config, finalProps1,
+            try (Connection connection = DebeziumJdbcStorageOperations.openOffsetConnection(props)) {
+                debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config, props,
                         binlogFile, binlogPosition, gtid);
             }
+            userProperties.putAll(changes);
             log.info("Processed binlog update request");
-        });
-        //Delete offsets
-        app.delete("/schema-history", ctx -> {
-            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(finalProps1));
-            String response = "";
+        }));
 
-            try {
-                DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
-                HikariDataSource  ds = HikariDbSource.getInstance(SYSTEM_DB);
-                Connection connection = ds.getConnection();
-                debeziumJdbcStorageOperations.deleteSchemaHistory(connection, config, finalProps1);
-                connection.close();
-            } catch (Exception e) {
-                log.error("Client - Error deleting schema history", e);
-                ctx.result(e.toString());
-                ctx.status(HttpStatus.INTERNAL_SERVER_ERROR);
-                return;
+        app.delete("/schema-history", whileStopped(ctx -> {
+            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(props));
+            try (Connection connection = DebeziumJdbcStorageOperations.openHistoryConnection(props)) {
+                new DebeziumJdbcStorageOperations().deleteSchemaHistory(connection, config, props);
             }
-            ctx.result(response);
+        }));
 
-        });
-
-        app.post("/lsn", ctx -> {
+        app.post("/lsn", whileStopped(ctx -> {
             String body = ctx.body();
             JSONObject jsonObject = (JSONObject) new JSONParser().parse(body);
             String lsn = (String) jsonObject.get(LSN);
 
-            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(finalProps1));
+            ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(props));
 
             DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
-            HikariDataSource  ds = HikariDbSource.getInstance(SYSTEM_DB);
-            try (Connection connection = ds.getConnection()) {
-                debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config, finalProps1, lsn);
+            try (Connection connection = DebeziumJdbcStorageOperations.openOffsetConnection(props)) {
+                debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config, props, lsn);
             }
             log.info("Processed LSN update request");
-        });
+        }));
 
-        Properties finalProps = props;
-        app.get("/start", ctx -> {
-            finalProps.putAll(userProperties);
-            CompletableFuture<String> cf = ClickHouseDebeziumEmbeddedApplication.startDebeziumEventLoop(injector, finalProps);
-            ctx.result("Started Replication...., this might take 60 seconds....");
-        });
-
-        app.get("/restart", ctx -> {
-            log.info("Restarting sink connector");
-            ClickHouseDebeziumEmbeddedApplication.stop();
-
-            finalProps.putAll(userProperties);
-            CompletableFuture<String> cf = ClickHouseDebeziumEmbeddedApplication.startDebeziumEventLoop(injector, finalProps);
-            ctx.result("Started Replication....");
-
-        });
+        Handler restart = ctx -> ctx.future(() -> ClickHouseDebeziumEmbeddedApplication
+                .startDebeziumEventLoop(injector, props)
+                .thenAccept(ctx::result)
+                .exceptionally(failure -> {
+                    log.error("Failed to start replication", failure);
+                    ctx.status(HttpStatus.INTERNAL_SERVER_ERROR).result("Failed to start replication");
+                    return null;
+                }));
+        app.get("/start", restart);
+        app.get("/restart", restart);
+        return app;
     }
+
+    private static Handler whileStopped(Handler action) {
+        return ctx -> {
+            // Serialize checkpoint changes with start and stop, including asynchronous engine startup.
+            synchronized (ClickHouseDebeziumEmbeddedApplication.class) {
+                if (ClickHouseDebeziumEmbeddedApplication.isReplicationRequested()
+                        || ReplicationStatusSingleton.getInstance().isReplicationRunning()) {
+                    ctx.status(HttpStatus.BAD_REQUEST).result("Stop replication before changing storage");
+                    return;
+                }
+                try {
+                    action.handle(ctx);
+                } catch (Exception e) {
+                    log.error("Storage operation failed", e);
+                    ctx.status(HttpStatus.INTERNAL_SERVER_ERROR).result("Storage operation failed");
+                }
+            }
+        };
+    }
+
     // Stop the javalin server
     public static void stop() {
         if(app != null)

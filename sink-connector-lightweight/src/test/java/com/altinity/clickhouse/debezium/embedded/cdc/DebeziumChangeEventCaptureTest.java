@@ -17,6 +17,28 @@ import static org.junit.Assert.assertTrue;
 public class DebeziumChangeEventCaptureTest {
 
     @Test
+    void testOffsetKeyUsesConfiguredNameAndTopicPrefix() {
+        var props = new java.util.Properties();
+        props.setProperty("name", "replica-one");
+        props.setProperty("topic.prefix", "source-1");
+        var storage = new DebeziumOffsetStorage();
+        assertEquals("[\"replica-one\",{\"server\":\"source-1\"}]", storage.getOffsetKey(props));
+        assertEquals("`sales-db`.`offsets`", DebeziumOffsetStorage.quotedTable("sales-db.offsets"));
+        assertEquals("`offsets`", DebeziumOffsetStorage.quotedTable("offsets"));
+    }
+
+    @Test
+    void lsnKeepsHighBitsWithoutPreviousOffset() throws ParseException {
+        var storage = new DebeziumOffsetStorage();
+        var json = new org.json.simple.parser.JSONParser();
+        for (String record : new String[]{null, ""}) {
+            var offset = (org.json.simple.JSONObject) json.parse(storage.updateLsnInformation(record, "1/0000000A"));
+            assertEquals(4294967306L, offset.get("lsn"));
+            assertEquals(4294967306L, offset.get("lsn_proc"));
+        }
+    }
+
+    @Test
     @DisplayName("Unit test to check if the LSN record is created properly")
     public void testUpdateBingLogInformation() throws ParseException {
         String record = "{\"transaction_id\":null,\"ts_sec\":1687278006,\"file\":\"mysql-bin.000003\",\"pos\":1156385,\"gtids\":\"30fd82c7-0f86-11ee-9e3b-0242c0a86002:1-2442\",\"row\":1,\"server_id\":266,\"event\":2}";
