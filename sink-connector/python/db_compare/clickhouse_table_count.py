@@ -33,18 +33,16 @@ def get_connection(clickhouse_user, clickhouse_password):
 
 def get_tables_from_regex(conn):
     if args.no_wc:
-        return [[args.tables_regex]]
+        return [[args.tables_regex, ""]]
 
-    schema = args.clickhouse_database
-    partition_clause = ""
+    query = "select name, partition_key from system.tables where database=%(db)s and match(name, %(pattern)s)"
+    params = {"db": args.clickhouse_database, "pattern": args.tables_regex}
     if args.include_partitions_regex:
-        partition_clause = f" and (database, table) in (select distinct database, table from system.parts where database = '{schema}' and match(table,'{args.tables_regex}') and active and match(partition,'{args.include_partitions_regex}'))"
-
-    strCommand = f"select name, partition_key from system.tables where database = '{schema}' and match(name,'{args.tables_regex}') {partition_clause} order by 1"
-    logging.debug(f"REGEX QUERY: {strCommand}")
-    (rowset, rowcount) = execute_sql(conn, strCommand)
-    x = rowset
-    return x
+        query += (" and name in (select table from system.parts where database=%(db)s "
+                  "and active and match(partition, %(partition)s))")
+        params["partition"] = args.include_partitions_regex
+    rows, _ = execute_sql(conn, query + " order by 1", params)
+    return rows
 
 
 def calculate_table_count(table, partition_key, clickhouse_user, clickhouse_password):
@@ -53,31 +51,29 @@ def calculate_table_count(table, partition_key, clickhouse_user, clickhouse_pass
         if rex_ignore_tables.match(table):
             logging.info("Ignoring "+table + " due to ignore_regex_tables")
             return
-    threads = []
-    threadID = 1
-    # 
     conn = get_connection(clickhouse_user, clickhouse_password)
-    partition_query = f"select distinct partition from system.parts where database = '{args.clickhouse_database}' and table='{table}' and active and match(partition,'{args.include_partitions_regex}') order by partition"
-    (rowset, rowcount) = execute_sql(conn, partition_query)
-    conn.close()
-    conn = get_connection(clickhouse_user, clickhouse_password)
-    table_count = 0
-    for row in rowset:
-      partition_value = row[0]
-      # 
-      sql = f"select count(*) cnt from {args.clickhouse_database}.{table} final where 1=1"
-      if args.include_partitions_regex and partition_key != '':
-          sql += f" and {partition_key} = '{partition_value}' " 
-      if args.where:
-          sql = sql + " and " + args.where
-      sql += " settings do_not_merge_across_partitions_select_final=1"
-      # unsafe due to https://github.com/ClickHouse/ClickHouse/issues/49685
-      #sql += " settings do_not_merge_across_partitions_select_final=1" 
-      (rowset, rowcount) = execute_sql(conn, sql)
-      table_count += rowset[0][0]
+    try:
+        columns, engine = table_metadata(conn, args.clickhouse_database, table)
+        _, live = replication_columns(engine, {row[0] for row in columns}, args.sign_column, args.new_rmt)
+        predicates = [live] if live else []
+        if args.include_partitions_regex:
+            predicates.append("_partition_id IN (SELECT partition_id FROM system.parts "
+                              "WHERE database=%(db)s AND table=%(table)s "
+                              "AND active AND match(partition, %(partition)s))")
+        if args.where:
+            predicates.append(f"({args.where})")
+        sql = f"select count(*) from {qualified_table(args.clickhouse_database, table, engine)}"
+        if predicates:
+            sql += " where " + " and ".join(predicates)
+        if args.include_partitions_regex:
+            rows, _ = execute_sql(conn, sql, {"db": args.clickhouse_database, "table": table,
+                                               "partition": args.include_partitions_regex})
+        else:
+            rows, _ = execute_sql(conn, sql)
+        logging.info(f"Count for table {args.clickhouse_database}.{table} = {rows[0][0]}")
+    finally:
+        conn.close()
 
-    logging.info(f"Count for table {args.clickhouse_database}.{table} = {table_count}")    
-    conn.close()
 
 # hack to add the user to the logger, which needs it apparently
 old_factory = logging.getLogRecordFactory()
@@ -109,9 +105,12 @@ def main():
     parser.add_argument('--clickhouse_database',
                         help='ClickHouse database', required=True)
     parser.add_argument('--clickhouse_port',
-                        help='ClickHouse port', default=9000, required=False)
+                        help='ClickHouse port', default=9000, type=int, required=False)
     parser.add_argument('--secure',
-                        help='True or False', default=False, required=False)
+                        help='True or False', type=boolean_option, default=False, required=False)
+    parser.add_argument('--sign_column', default=os.getenv('CLICKHOUSE_SIGN_COLUMN'),
+                        help='Override the detected marker column, or pass an empty string to disable filtering')
+    parser.add_argument('--new_rmt', nargs='?', const=True, type=boolean_option, help='Use 0 for live rows instead of a positive sign')
     parser.add_argument('--tables_regex', help='table regexp', required=True, default='.')
     parser.add_argument('--include_partitions_regex', help='partitions regex', required=False, default=None)
     parser.add_argument('--where', help='where clause', required=False)
@@ -142,18 +141,23 @@ def main():
         handler.setLevel(logging.DEBUG)
 
     clickhouse_user = args.clickhouse_user
-    clickhouse_password = args.clickhouse_password
+    clickhouse_password = args.clickhouse_password if args.clickhouse_password is not None else os.getenv("CLICKHOUSE_PASSWORD")
 
     # check parameters
-    if args.clickhouse_password:
-        logging.warning("Using password on the command line is not secure, please specify a config file ")
-        assert args.clickhouse_user is not None, "--clickhouse_user must be specified"
+    if clickhouse_password is not None:
+        if args.clickhouse_password is not None:
+            logging.warning("Using password on the command line is not secure, please specify a config file ")
+        if not clickhouse_user:
+            parser.error("--clickhouse_user must be specified when using a password")
     else:
         config_file = args.clickhouse_config_file
         (clickhouse_user, clickhouse_password) = resolve_credentials_from_config(config_file)
     try:
         conn =  get_connection(clickhouse_user, clickhouse_password)
-        tables = get_tables_from_regex(conn)
+        try:
+            tables = get_tables_from_regex(conn)
+        finally:
+            conn.close()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as executor:
             futures = []

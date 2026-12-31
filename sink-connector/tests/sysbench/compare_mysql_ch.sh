@@ -1,19 +1,15 @@
-#!/bin/bash
-
-set +x
-
-rm -fr MySQL.tsv
-rm -fr CH.tsv
-
-if [[ $1 == "bulk_insert" || $1 == "oltp_insert" ]]; then
-  docker exec -it clickhouse clickhouse-client --multiquery -uroot --password root --query "use test; select id ,k from test.sbtest1 where _sign !=-1 order by id format TSV" | grep -v "<jemalloc>" >CH.tsv
-else
-  docker exec -it clickhouse clickhouse-client --multiquery -uroot --password root --query "use test; select id  ,k, c, pad  from test.sbtest1 final where _sign !=-1 order by id format TSV" | grep -v "<jemalloc>" >CH.tsv
+#!/usr/bin/env bash
+set -euo pipefail
+columns='id,k,c,pad'
+if [[ ${1:-} == bulk_insert ]]; then
+    columns='id,k'
 fi
-  docker exec -it mysql-master mysql -uroot -proot -B -N -e "select * from sbtest.sbtest1 order by id" | grep -v "Using a password on the command line interface" >MySQL.tsv
-
+where='_sign > 0'
+if [[ ${NEW_RMT:-false} == true ]]; then
+    where='is_deleted = 0'
+fi
+docker exec clickhouse clickhouse-client -uroot --password root \
+    --query "SELECT $columns FROM test.sbtest1 FINAL WHERE $where ORDER BY id FORMAT TSV" >CH.tsv
+docker exec mysql-master mysql -uroot -proot -B -N \
+    -e "SELECT $columns FROM sbtest.sbtest1 ORDER BY id" >MySQL.tsv
 diff --strip-trailing-cr MySQL.tsv CH.tsv
-
-#
-#rm -fr MySQL.tsv
-#rm -fr CH.tsv

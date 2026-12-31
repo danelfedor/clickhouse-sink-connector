@@ -19,11 +19,11 @@ do
   ../../deploy/./configure_sysbench.sh
   echo "*** Running Sysbench tests ****"
   ./run_sysbench_tests.sh -t $sysbench_test
-  result=$(./compare_mysql_ch.sh $sysbench_test)
-  if [ -z "$result" ]
+  if ./compare_mysql_ch.sh "$sysbench_test"
   then
     echo "**** Sysbench successful -****" $sysbench_test
   else
     echo "**** Sysbench failed *****"  $sysbench_test
+    exit 1
   fi
 done

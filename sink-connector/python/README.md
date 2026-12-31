@@ -42,6 +42,20 @@ python db_load/clickhouse_loader.py --clickhouse_host localhost  --clickhouse_da
 If you loaded the same data in MySQL, you can then run checksums (see test_db.sh)
 
 ## Table checksums
+
+The ClickHouse comparison commands use `FINAL` and detect connector metadata
+on ReplacingMergeTree and CollapsingMergeTree tables, including replicated
+variants. Plain MergeTree tables keep every column and row by default.
+For manually added technical columns, scope overrides to the affected tables.
+
+```sh
+CLICKHOUSE_EXCLUDE_COLUMNS=_version,is_deleted CLICKHOUSE_SIGN_COLUMN=is_deleted \
+  ../tests/compare_tables.sh source replica table1 table2
+```
+
+`--exclude_columns=_version,is_deleted` omits those columns from the checksum.
+`--sign_column=is_deleted` filters deleted rows in both checksum and count commands.
+
 **Note**: Only `Python 3.10` is supported\
 **Credits** : https://www.sisense.com/blog/hashing-tables-to-ensure-consistency-in-postgres-redshift-and-mysql/
 

@@ -1,63 +1,19 @@
-#!/bin/bash
-today_date=$(date +%F)
-
-if [ -z $1 ]; then
-  TAG=$today_date
-else
-  TAG=$1
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+python3 -m pip install -r ../python/requirements.txt
+(cd ../deploy/docker && ./start-docker-compose.sh "${1:-$(date +%F)}") &
+compose_pid=$!
+sleep 30
+if ! kill -0 "$compose_pid" 2>/dev/null; then
+    wait "$compose_pid"
+    echo "Compose exited before the tests started" >&2
+    exit 1
 fi
 
-
-
-cd ../deploy/docker
-./start-docker-compose.sh $TAG &
-
-sleep 30
-
-cd ..
-echo "Setting up DATATYPES database"
-./configure_datatypes.sh > /dev/null
+(cd ../deploy && ./configure_datatypes.sh)
 sleep 15
-
-#echo "Setting up Sakila database"
-#./configure_sakila.sh
-#sleep 15
-cd ../python
-pip install -r requirements.txt > /dev/null
-
-cd ../tests
-echo "Compare DATATYPES MySQL/CH checksum"
 ./diff_datatypes_data.sh
-sleep 10
-
-cd ../deploy
-echo "Removing Datatypes debezium/sink connector"
-#./debezium-delete.sh datatypes
-./sink-delete.sh datatypes
-
-#cd docker
-#docker-compose stop debezium
-#docker-compose stop sink
-#sleep 15
-#
-#docker-compose start debezium
-#docker-compose start sink
-
-cd ..
-echo "Setting up Menagerie database"
-./configure_menagerie.sh
+(cd ../deploy && ./sink-delete.sh datatypes && bash ./configure_menagerie.sh)
 sleep 15
-
-cd ../tests
-echo "Compare MENAGERIE MySQL/CH checksum"
 ./diff_menagerie_data.sh
-sleep 10
-#echo "Compare Sakila MySQL/CH checksum"
-#./diff_sakila_data.sh
-
-sleep 5
-
-cd ../deploy/docker
-#./stop-docker-compose.sh > /dev/null
-
-exit 0

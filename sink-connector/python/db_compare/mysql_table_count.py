@@ -39,10 +39,6 @@ def compute_count(table, statements, mysql_user, mysql_password):
         conn.close()
     return count
 
-@staticmethod
-def fstr(template, partition_expression):
-        return eval(f"f'{template}'")
-
 def select_table_statements(conn, table):
     # TODO adjust the number as a parameter
     statements = []
@@ -62,7 +58,7 @@ def select_table_statements(conn, table):
                                            non_partitioned_tables_only=args.non_partitioned_tables_only)
 
 
-    partitions = partitions.fetchall()
+    partitions = partitions.mappings().all()
     if len(partitions) > 0:
         for partition in partitions:
             partition_name = partition['partition_name']
@@ -70,8 +66,8 @@ def select_table_statements(conn, table):
             partition_clause = ""
             if partition_name is not None:
                 partition_clause = f" partition({partition_name})"
-                where = fstr(where, partition_expression) 
-            sql = f"select count(*) from {schema}.{table} {partition_clause} {where}"
+            clause = where.replace("{partition_expression}", partition_expression or "")
+            sql = f"select count(*) from `{schema}`.`{table}` {partition_clause} {clause}"
             statements.append(('set local innodb_parallel_read_threads=32', sql))
     return statements
 
@@ -150,7 +146,7 @@ def main():
                         help='MySQL database', required=True)
     parser.add_argument('--mysql_port', help='MySQL port',
                         default=3306, required=False)
-    parser.add_argument('--include_tables_regex', help='table regexp', required=False, default='.')
+    parser.add_argument('--include_tables_regex', '--tables_regex', help='table regexp', required=False, default='.')
     parser.add_argument('--exclude_tables_regex',
                         help='exclude table regexp', required=False)
     parser.add_argument('--include_partitions_regex', help='partitions regex', required=False, default=None)
@@ -192,12 +188,14 @@ def main():
         handler.setLevel(logging.DEBUG)
 
     mysql_user = args.mysql_user
-    mysql_password = args.mysql_password
+    mysql_password = args.mysql_password if args.mysql_password is not None else os.getenv("MYSQL_PASSWORD")
 
     # check parameters
-    if args.mysql_password:
-        logging.warning("Using password on the command line is not secure, please specify a config file ")
-        assert args.mysql_user is not None, "--mysql_user must be specified"
+    if mysql_password is not None:
+        if args.mysql_password is not None:
+            logging.warning("Using password on the command line is not secure, please specify a config file ")
+        if not mysql_user:
+            parser.error("--mysql_user must be specified when using a password")
     else:
         config_file = args.defaults_file
         (mysql_user, mysql_password) = resolve_credentials_from_config(config_file)
@@ -205,12 +203,13 @@ def main():
     try:
         conn = get_mysql_connection(args.mysql_host, mysql_user,
                                 mysql_password, args.mysql_port, args.mysql_database)
-        tables = get_tables_from_regexp(conn, args.include_tables_regex)
+        with conn:
+            tables = list(get_tables_from_regexp(conn, args.include_tables_regex))
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as executor:
             futures = []
-            for table in tables.fetchall():
+            for table in tables:
                 futures.append(executor.submit(
-                    calculate_table_count, table['table_name'], mysql_user, mysql_password))
+                    calculate_table_count, table[0] if args.no_wc else table[1], mysql_user, mysql_password))
             for future in concurrent.futures.as_completed(futures):
                 if future.exception() is not None:
                     raise future.exception()

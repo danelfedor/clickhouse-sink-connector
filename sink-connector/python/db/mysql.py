@@ -6,6 +6,7 @@ import pymysql
 import pymysql as mysql
 import warnings
 from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
 
 binary_datatypes = ('blob', 'varbinary', 'point', 'geometry', 'bit', 'binary', 'linestring',
                     'geomcollection', 'multilinestring', 'multipolygon', 'multipoint', 'polygon')
@@ -18,8 +19,9 @@ def is_binary_datatype(datatype):
 
 
 def get_mysql_connection(mysql_host, mysql_user, mysql_passwd, mysql_port, mysql_database):
-    url = 'mysql+pymysql://{user}:{passwd}@{host}:{port}/{db}?charset=utf8mb4'.format(
-        host=mysql_host, user=mysql_user, passwd=mysql_passwd, port=int(mysql_port), db=mysql_database)
+    url = URL.create("mysql+pymysql", username=mysql_user, password=mysql_passwd,
+                     host=mysql_host, port=int(mysql_port), database=mysql_database,
+                     query={"charset": "utf8mb4"})
     engine = create_engine(url)
     conn = engine.connect()
     return conn
@@ -91,7 +93,7 @@ def execute_mysql(conn, strSql):
     rowset = None
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter('always')
-        rowset = conn.execute(strSql)
+        rowset = conn.exec_driver_sql(strSql)
         rowcount = -1
     if len(w) > 0:
         logging.warning("SQL warnings : "+str(len(w)))
@@ -106,7 +108,7 @@ def resolve_credentials_from_config(config_file):
     assert os.path.isfile(config_file), f"Path {config_file} must exist"
     assert config_file.endswith(".cnf"), f"Supported configuration extensions .cnf"
     # ini file read
-    config = configparser.ConfigParser()
+    config = configparser.ConfigParser(interpolation=None)
     config.read(config_file)
     assert  'client' in config, f"Expected a [client] section in f{config_file}"
     mysql_user = config['client']['user']

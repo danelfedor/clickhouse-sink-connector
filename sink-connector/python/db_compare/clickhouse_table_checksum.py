@@ -10,6 +10,7 @@ import argparse
 import concurrent.futures
 import datetime
 import hashlib
+import json
 import logging
 import os
 import re
@@ -49,6 +50,10 @@ def compute_checksum(table, clickhouse_user, clickhouse_password, statements):
             if rowcount != -1:
                 logging.debug("Rows affected "+str(rowcount))
             if result != None and rowcount > 0:
+                if args.json_rows:
+                    for row in result:
+                        debug_out.write(json.dumps([None if value is None else str(value) for value in row]) + "\n")
+                    continue
                 x = [element for tupl in result for element in tupl]
 
                 md5_sum = ""
@@ -73,141 +78,60 @@ def compute_checksum(table, clickhouse_user, clickhouse_password, statements):
                     logging.info("Checksum for table "+args.clickhouse_database +
                                  "."+table+" = "+m.hexdigest() + " count "+str(cnt))
 
-        if args.debug_output:
-            debug_out.close()
     finally:
+        if debug_out:
+            debug_out.close()
         conn.close()
 
 
-def get_primary_key_columns(conn, table_schema, table_name):
-    sql = """
-    SELECT
-    name
-    FROM system.columns
-    WHERE (database = '{table_schema}') AND (table = '{table_name}') AND (is_in_primary_key = 1)
-    ORDER BY position ASC
-""".format(table_schema=table_schema, table_name=table_name)
-    (rowset, count) = execute_sql(conn, sql)
-    res = []
-    for row in rowset:
-        if row[0] is not None:
-            res.append(row[0])
-    return res
+def metadata_columns(engine, names):
+    return replication_columns(engine, names, args.sign_column, args.new_rmt, args.exclude_columns)
 
 
 def get_table_checksum_query(conn, table):
-    #logging.info(f"Excluded columns before join, {args.exclude_columns}")
-    excluded_columns = "','".join(args.exclude_columns)
-    excluded_columns = [f'{column}' for column in excluded_columns.split(',')]
-    #excluded_columns = "'"+excluded_columns+"'"
-    logging.info(f"Excluded columns, {excluded_columns}")
-    excluded_columns_str = ','.join((f"'{col}'" for col in excluded_columns))
-    checksum_query="select name, type, if(match(type,'Nullable'),1,0) is_nullable, numeric_scale from system.columns where database='" + args.clickhouse_database+"' and table = '"+table+"' and name not in ("+ excluded_columns_str +") order by position"
+    rows, engine = table_metadata(conn, args.clickhouse_database, table)
+    excluded, predicate = metadata_columns(engine, {row[0] for row in rows})
+    rowset = [row for row in rows if row[0] not in excluded]
+    if not rowset:
+        raise ValueError(f"No comparable columns for {table}")
 
-    (rowset, rowcount) = execute_sql(conn, checksum_query)
-    #logging.info(f"CHECKSUM QUERY: {checksum_query}")
-
-    select = ""
+    expressions = []
     nullables = []
-    columns = []
-    data_types = {}
-    first_column = True
-    for row in rowset:
-        column_name = '"'+row[0]+'"'
-        data_type = row[1]
-        is_nullable = row[2]
-        numeric_scale = row[3]
-        columns.append(row[0])
-        unhex = row[0] in args.hex_columns
-        if not first_column:
-            select += "||"
-
-        if is_nullable == 1:
-            nullables.append(column_name)
-            select += " case when "+column_name+" is null then '' else "
-            if first_column:
-                select += " "
-
-        if not first_column:
-            select += "'#'||"
-
-        if 'timestamp' in data_type:
-            select += "replace(to_char("+column_name + \
-                ",'YYYY-MM-DD HH24:MI:SS.US'),'1900-01-01 ','')"
+    for name, data_type, is_nullable, numeric_scale in rowset:
+        column = '"' + name.replace('"', '""') + '"'
+        if is_nullable:
+            nullables.append(column)
+        if data_type in ("Bool", "Nullable(Bool)"):
+            expression = f"toString(toUInt8({column}))"
+        elif "Decimal" in data_type:
+            expression = f"toDecimalString({column}, {numeric_scale})"
+        elif "DateTime" in data_type:
+            value = f"least(toString({column}), '{args.max_datetime_value}')"
+            expression = f"if(position({value}, '.') > 0, trim(TRAILING '.' FROM trim(TRAILING '0' FROM {value})), {value})"
+        elif name in args.hex_columns:
+            expression = f"toString(unhex({column}))"
         else:
-            if 'Bool' == data_type:
-                select += "toString(toUInt8("+column_name+"))"
-            elif 'date' == data_type:
-                select += "to_char("+column_name + ",'YYYY-MM-DD')"
-            elif "Decimal" in data_type:
-                # custom function due to https://github.com/ClickHouse/ClickHouse/issues/30934
-                # requires this function : CREATE OR REPLACE FUNCTION format_decimal AS (x, scale) -> if(locate(toString(x),'.')>0,concat(toString(x),repeat('0',toUInt8(scale-(length(toString(x))-locate(toString(x),'.'))))),concat(toString(x),'.',repeat('0',toUInt8(scale))))
-                select += "toDecimalString("+column_name + \
-                    ","+str(numeric_scale)+")"
-            elif "DateTime64(0" in data_type:
-                select += f"toString({column_name})"
-            elif "DateTime64(6" in data_type:
-                select += f"if(toString({column_name}) > '{args.max_datetime_value}', '{args.max_datetime_value}', toString({column_name}))"
-            elif "DateTime" in data_type:
-                select += f"trim(TRAILING '.' from (trim(TRAILING '0' FROM toString({column_name}))))"
-            else:
-                if 'time without time zone' == data_type:
-                    select += "replace(to_char("+column_name + \
-                        ",'HH24:MI:SS.US'),'1900-01-01 ','')"
-                else:
-                    if unhex:
-                        select += "toString(unhex("+column_name + "))"
-                    else:
-                        select += "toString("+column_name + ")"
+            expression = f"toString({column})"
+        expressions.append(f"if(isNull({column}), NULL, {expression})" if is_nullable else expression)
 
-        if is_nullable == 1:
-            select += " end"
-        first_column = False
-        data_types[row[0]] = data_type
-    logging.debug(str(nullables))
-    if len(nullables) > 0:
-        select += "||'#'"
-        for nullable in nullables:
-            select += "|| case when "+nullable+" is null then '1' else '0' end "
-    query = "select "+select+"||','  as query from " + \
-        args.clickhouse_database+"."+table
-
-    primary_key_columns = get_primary_key_columns(conn,
-        args.clickhouse_database, table)
-    logging.debug(str(primary_key_columns))
-    order_by_columns = ""
-    if len(primary_key_columns) > 0:
-        order_by_columns = ','.join(primary_key_columns)
+    if args.json_rows:
+        select = ", ".join(expressions)
     else:
-        order_by_columns = ','.join(columns)
-
-    query = "select "+select+"||','  as query from " + \
-        args.clickhouse_database+"."+table
-
-    if len(primary_key_columns) > 0:
-        query += " order by " + order_by_columns
-
-    external_column_types = ""
-    for column in primary_key_columns:
-        external_column_types += ","+column+" "+data_types[column]
-
-    logging.debug("order by columns "+order_by_columns)
-    return (query, select, order_by_columns, external_column_types)
+        # Match MySQL CONCAT_WS, which drops NULLs including the leading delimiter.
+        if nullables:
+            expressions.append("concat(" + ",".join(f"toString(isNull({col}))" for col in nullables) + ")")
+        select = "arrayStringConcat(arrayFilter(x -> isNotNull(x), [" + ",".join(expressions) + "]), '#')"
+    return select, predicate, engine
 
 
-def select_table_statements(table, query, select_query, order_by, external_column_types, _where):
-    statements = []
-    external_table_name = args.clickhouse_database+"."+table
-    limit = ""
-    if args.debug_limit:
-        limit = " limit "+args.debug_limit
-    where = "1=1"
-    if _where:
-       where = _where
-
-    # skip deleted rows
-    if args.sign_column != '':
-      where+= f" and {args.sign_column} > 0 "
+def select_table_statements(table, select_query, _where, predicate, engine):
+    source = qualified_table(args.clickhouse_database, table, engine)
+    limit = " limit " + args.debug_limit if args.debug_limit else ""
+    where = _where or "1=1"
+    if predicate:
+        where = f"({where}) and {predicate}"
+    if args.debug_output:
+        return [f"select {select_query} from {source} where {where} {limit}"]
 
     sql = """ select
       count(*) as "cnt",
@@ -222,28 +146,19 @@ def select_table_statements(table, query, select_query, order_by, external_colum
 
       )) as "hash"
 
-      from {schema}.{table} final where {where} /*order by {order_by}*/ {limit}
+      from {source} where {where} {limit}
 	  
-	  ) as t""".format(select_query=select_query, schema=args.clickhouse_database, table=table, where=where, order_by=order_by, limit=limit)
-
-    if args.debug_output:
-        sql = """select  {select_query}  as "hash"   from {schema}.{table} final where  {where} {limit} settings do_not_merge_across_partitions_select_final=1""".format(
-            select_query=select_query, schema=args.clickhouse_database, table=table, where=where, order_by=order_by, limit=limit)
-    statements.append(sql)
-    return statements
+	  ) as t""".format(select_query=select_query, source=source, where=where, limit=limit)
+    return [sql]
 
 
 def get_tables_from_regex(conn):
     if args.no_wc:
         return [[args.tables_regex]]
 
-    schema = args.clickhouse_database
-    strCommand = "select name from system.tables where database = '{d}' and match(name,'{t}') order by 1".format(
-        d=schema, t=args.tables_regex)
-    logging.info(f"REGEX QUERY: {strCommand}")
-    (rowset, rowcount) = execute_sql(conn, strCommand)
-    x = rowset
-    return x
+    query = "select name from system.tables where database=%(db)s and match(name, %(pattern)s) order by 1"
+    rows, _ = execute_sql(conn, query, {"db": args.clickhouse_database, "pattern": args.tables_regex})
+    return rows
 
 
 def calculate_checksum(table, clickhouse_user, clickhouse_password, where):
@@ -252,32 +167,12 @@ def calculate_checksum(table, clickhouse_user, clickhouse_password, where):
         if rex_ignore_tables.match(table):
             logging.info("Ignoring "+table + " due to ignore_regex_tables")
             return
-    threads = []
-    threadID = 1
-    # calculate the current date
-
-    statements = []
-    #
-    # Create new threads to execute the sync
-
-    # we need to count the values in CH first
-    sql = "select count(*) cnt from "+args.clickhouse_database+"."+table
-    if where:
-        sql = sql + " where " + where
-
     conn = get_connection(clickhouse_user, clickhouse_password)
-    (rowset, rowcount) = execute_sql(conn, sql)
-    if rowcount == 0:
-        logging.info("No rows in ClickHouse. Nothing to sync.")
-        logging.info("Checksum for table {schema}.{table} = d41d8cd98f00b204e9800998ecf8427e count 0".format(
-            schema=args.clickhouse_database, table=table))
-        return
-
-    # generate the file from ClickHouse
-    (query, select_query, distributed_by,
-     external_table_types) = get_table_checksum_query(conn, table)
-    statements = select_table_statements(
-        table, query, select_query, distributed_by, external_table_types, where)
+    try:
+        select_query, predicate, engine = get_table_checksum_query(conn, table)
+    finally:
+        conn.close()
+    statements = select_table_statements(table, select_query, where, predicate, engine)
     compute_checksum(table, clickhouse_user, clickhouse_password, statements)
 
 
@@ -293,9 +188,6 @@ def record_factory(*args, **kwargs):
 
 logging.setLogRecordFactory(record_factory)
 
-create_function_format_decimal = '''CREATE OR REPLACE FUNCTION format_decimal AS (x, scale) -> if(locate(toString(x),'.')>0,concat(toString(x),repeat('0',toUInt8(scale-(length(toString(x))-locate(toString(x),'.'))))),concat(toString(x),if(scale=0,'','.'),repeat('0',toUInt8(scale))))'''
-
-
 def main():
 
     parser = argparse.ArgumentParser(description='''
@@ -304,27 +196,29 @@ def main():
           ''')
     # Required
     parser.add_argument('--clickhouse_host',
-                        help='ClickHouse host', required=True)
-    parser.add_argument('--clickhouse_user',
+                        help='ClickHouse host', default=os.getenv('CLICKHOUSE_HOST'), required=not os.getenv('CLICKHOUSE_HOST'))
+    parser.add_argument('--clickhouse_user', default=os.getenv('CLICKHOUSE_USER'),
                         help='ClickHouse user', required=False)
     parser.add_argument('--clickhouse_password',
                         help='CH password (discouraged option use a configuration file)', required=False, default=None)
     parser.add_argument('--clickhouse_config_file',
                         help='CH config file either xml or yaml, default is ./clickhouse-client.xml', required=False, default='./clickhouse-client.xml')
     parser.add_argument('--clickhouse_database',
-                        help='ClickHouse database', required=True)
+                        help='ClickHouse database', default=os.getenv('CLICKHOUSE_DATABASE'), required=not os.getenv('CLICKHOUSE_DATABASE'))
     parser.add_argument('--clickhouse_port',
-                        help='ClickHouse port', default=9000, required=False)
+                        help='ClickHouse port', default=os.getenv("CLICKHOUSE_PORT", "9000"), type=int, required=False)
     parser.add_argument('--secure',
-                        help='True or False', default=False, required=False)
-    parser.add_argument('--sign_column', help='Override sign column, by default its _sign', default='_sign', required=False)
-    parser.add_argument('--tables_regex', help='table regexp', required=True)
+                        help='True or False', type=boolean_option, default=False, required=False)
+    parser.add_argument('--sign_column', default=os.getenv('CLICKHOUSE_SIGN_COLUMN'), help='Override the detected marker column, or pass an empty string to disable filtering')
+    parser.add_argument('--new_rmt', nargs='?', const=True, type=boolean_option, help='Use 0 for live rows instead of a positive sign')
+    parser.add_argument('--tables_regex', help='table regexp', default='.*')
     parser.add_argument('--where', help='where clause', required=False)
     parser.add_argument('--order_by', help='order by` clause', required=False)
     parser.add_argument('--ignore_tables_regex',
                         help='Ignore table regexp', required=False)
     parser.add_argument('--no_wc', action='store_true', default=False,
                         help='Runs wc first to determine the table names from the regex', required=False)
+    parser.add_argument('--json_rows', action='store_true', help='Write one JSON array per debug row, retaining NULLs and field boundaries')
     parser.add_argument('--debug_output', action='store_true', default=False,
                         help='Output the raw format to a file called out.txt', required=False)
     parser.add_argument(
@@ -334,15 +228,18 @@ def main():
     parser.add_argument('--debug', dest='debug',
                         action='store_true', default=False)
     # TODO change this to standard MaterializedMySQL columns https://github.com/Altinity/clickhouse-sink-connector/issues/78
-    parser.add_argument('--exclude_columns', help='columns exclude',
-                        nargs='*', default=['_sign,_version,is_deleted,_is_deleted'])
+    excluded = os.getenv('CLICKHOUSE_EXCLUDE_COLUMNS')
+    parser.add_argument('--exclude_columns', '--exclude-columns', nargs='*',
+                        default=[excluded] if excluded else None, help='Override detected metadata columns')
     parser.add_argument('--threads', type=int,
                         help='number of parallel threads', default=1)
     parser.add_argument(
-            '--max_datetime_value', help='Maximum Datetime64 datetime', default='2299-12-31 23:59:59.000000', required=False)
+            '--max_datetime_value', help='Maximum Datetime64 datetime', default='9999-12-31 23:59:59.999999', required=False)
 
     global args
     args = parser.parse_args()
+    if args.json_rows:
+        args.debug_output = True
 
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -360,20 +257,23 @@ def main():
         handler.setLevel(logging.DEBUG)
 
     clickhouse_user = args.clickhouse_user
-    clickhouse_password = args.clickhouse_password
+    clickhouse_password = args.clickhouse_password if args.clickhouse_password is not None else os.getenv("CLICKHOUSE_PASSWORD")
 
     # check parameters
-    if args.clickhouse_password:
-        logging.warning("Using password on the command line is not secure, please specify a config file ")
-        assert args.clickhouse_user is not None, "--clickhouse_user must be specified"
+    if clickhouse_password is not None:
+        if args.clickhouse_password is not None:
+            logging.warning("Using password on the command line is not secure, please specify a config file ")
+        if not clickhouse_user:
+            parser.error("--clickhouse_user must be specified when using a password")
     else:
         config_file = args.clickhouse_config_file
         (clickhouse_user, clickhouse_password) = resolve_credentials_from_config(config_file)
     try:
         conn =  get_connection(clickhouse_user, clickhouse_password)
-        tables = get_tables_from_regex(conn)
-        # CH does not print decimal with trailing zero, we need a custom function
-        execute_sql(conn, create_function_format_decimal)
+        try:
+            tables = get_tables_from_regex(conn)
+        finally:
+            conn.close()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as executor:
             futures = []
