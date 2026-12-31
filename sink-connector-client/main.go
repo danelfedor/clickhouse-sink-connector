@@ -1,17 +1,15 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"github.com/levigross/grequests"
 	"github.com/tidwall/pretty"
 	cli "github.com/urfave/cli"
+	"io"
 	"log"
 	"os"
 	"time"
 )
-
-var requestOptions = &grequests.RequestOptions{}
 
 type UpdateBinLog struct {
 	File           string `json:"binlog_file"`
@@ -28,45 +26,42 @@ type UpdateLsn struct {
 }
 
 const (
-	START_REPLICATION_COMMAND = "start_replica"
-	STOP_REPLICATION_COMAND   = "stop_replica"
-	STATUS_COMMAND            = "show_replica_status"
-	UPDATE_BINLOG_COMMAND     = "change_replication_source"
-	UPDATE_LSN_COMMAND        = "lsn"
-	DELETE_OFFSETS_COMMAND    = "delete_offsets"
+	START_REPLICATION_COMMAND     = "start_replica"
+	STOP_REPLICATION_COMAND       = "stop_replica"
+	STATUS_COMMAND                = "show_replica_status"
+	UPDATE_BINLOG_COMMAND         = "change_replication_source"
+	UPDATE_LSN_COMMAND            = "lsn"
+	DELETE_OFFSETS_COMMAND        = "delete_offsets"
 	DELETE_SCHEMA_HISTORY_COMMAND = "delete_schema_history"
 )
 
 const (
-	START_REPLICATION   = "start"
-	STOP_REPLICATION    = "stop"
-	RESTART_REPLICATION = "restart"
-	STATUS              = "status"
-	UPDATE_BINLOG       = "binlog"
-	UPDATE_LSN          = "lsn"
-	DELETE_OFFSETS      = "offsets"
+	START_REPLICATION     = "start"
+	STOP_REPLICATION      = "stop"
+	RESTART_REPLICATION   = "restart"
+	STATUS                = "status"
+	UPDATE_BINLOG         = "binlog"
+	UPDATE_LSN            = "lsn"
+	DELETE_OFFSETS        = "offsets"
 	DELETE_SCHEMA_HISTORY = "schema-history"
 )
 
-// Fetches the repos for the given Github users
-func getHTTPCall(url string) *grequests.Response {
-	resp, err := grequests.Get(url, requestOptions)
-	// you can modify the request by passing an optional RequestOptions struct
+func request(method, url string, body interface{}) (string, error) {
+	options := &grequests.RequestOptions{JSON: body}
+	resp, err := grequests.DoRegularRequest(method, url, options)
 	if err != nil {
-		log.Fatalln("Unable to make request: ", err)
+		return "", err
 	}
-	return resp
+	defer resp.RawResponse.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("%s %s failed with HTTP %d", method, url, resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.RawResponse.Body)
+	return string(data), err
 }
 
-func getHTTPDeleteCall(url string) *grequests.Response {
-    resp, err := grequests.Delete(url, requestOptions)
-    // you can modify the request by passing an optional RequestOptions struct
-    if err != nil {
-        log.Fatalln("Unable to make request: ", err)
-    }
-    return resp
-}
-/**
+/*
+*
 Function to get server url based on the parameters passed
 */
 func getServerUrl(action string, c *cli.Context) string {
@@ -120,7 +115,10 @@ func main() {
 			Usage: "Start the replication",
 			Action: func(c *cli.Context) error {
 				var serverUrl = getServerUrl(START_REPLICATION, c)
-				resp := getHTTPCall(serverUrl)
+				resp, err := request("GET", serverUrl, nil)
+				if err != nil {
+					return err
+				}
 				log.Println(resp)
 				return nil
 			},
@@ -131,8 +129,11 @@ func main() {
 			Action: func(c *cli.Context) error {
 				log.Println("***** Stopping replication..... *****")
 				var serverUrl = getServerUrl(STOP_REPLICATION, c)
-				resp := getHTTPCall(serverUrl)
-				log.Println(resp.String())
+				resp, err := request("GET", serverUrl, nil)
+				if err != nil {
+					return err
+				}
+				log.Println(resp)
 				log.Println("***** Replication stopped successfully *****")
 				return nil
 			},
@@ -144,8 +145,11 @@ func main() {
 			Action: func(c *cli.Context) error {
 				log.Println("***** Restarting replication..... *****")
 				var serverUrl = getServerUrl(RESTART_REPLICATION, c)
-				resp := getHTTPCall(serverUrl)
-				log.Println(resp.String())
+				resp, err := request("GET", serverUrl, nil)
+				if err != nil {
+					return err
+				}
+				log.Println(resp)
 				log.Println("***** Replication restarted successfully and configuration file reloaded from disk *****")
 				return nil
 			},
@@ -156,10 +160,12 @@ func main() {
 			Usage: "Status of replication",
 			Action: func(c *cli.Context) error {
 				var serverUrl = getServerUrl(STATUS, c)
-				resp := getHTTPCall(serverUrl)
+				resp, err := request("GET", serverUrl, nil)
+				if err != nil {
+					return err
+				}
 
-				//var j, _ = json.MarshalIndent(resp, "", "    ")
-				fmt.Println(string(pretty.Pretty([]byte(resp.String()))))
+				fmt.Println(string(pretty.Pretty([]byte(resp))))
 				return nil
 			},
 		},
@@ -207,11 +213,7 @@ func main() {
 					Required: false,
 				},
 			},
-			Action: func(c *cli.Context) error {
-
-				handleUpdateBinLogAction(c)
-				return nil
-			},
+			Action: handleUpdateBinLogAction,
 		},
 		{
 			Name:  UPDATE_LSN_COMMAND,
@@ -223,85 +225,68 @@ func main() {
 					Required: true,
 				},
 			},
-			Action: func(c *cli.Context) error {
-				handleUpdateLsn(c)
-				return nil
-			},
+			Action: handleUpdateLsn,
 		},
-        {
-            Name:  DELETE_OFFSETS_COMMAND,
-        	Usage: "Delete offsets from the sink connector",
-        	Action: func(c *cli.Context) error {
-        		handleDeleteOffsets(c)
-        		return nil
-        	},
-        },
-        {
-            Name:  DELETE_SCHEMA_HISTORY_COMMAND,
-            Usage: "Delete schema history from the sink connector",
-            Action: func(c *cli.Context) error {
-            	handleDeleteSchemaHistory(c)
-            	return nil
-            },
-        },
-    }
+		{
+			Name:   DELETE_OFFSETS_COMMAND,
+			Usage:  "Delete offsets from the sink connector",
+			Action: handleDeleteOffsets,
+		},
+		{
+			Name:   DELETE_SCHEMA_HISTORY_COMMAND,
+			Usage:  "Delete schema history from the sink connector",
+			Action: handleDeleteSchemaHistory,
+		},
+	}
 	app.Version = "1.0"
-	app.Run(os.Args)
+	if err := app.Run(os.Args); err != nil {
+		log.Fatal(err)
+	}
 }
 
-func handleDeleteOffsets(c *cli.Context) bool {
-    log.Println("***** Delete offsets from the sink connector *****")
-    log.Println("Are you sure you want to continue? (y/n): ")
-    	var userInput string
-    	fmt.Scanln(&userInput)
-    	if userInput != "y" {
-    		log.Println("Exiting...")
-    		return false
-    	} else {
-    		log.Println("Continuing...")
-    	}
-    // Call a REST DELETE API to delete offsets from the sink connector
-    var deleteOffsetsUrl = getServerUrl(DELETE_OFFSETS, c)
-    log.Println("Sending request to URL: " + deleteOffsetsUrl)
-    resp := getHTTPDeleteCall(deleteOffsetsUrl)
-    time.Sleep(5 * time.Second)
-    if resp.StatusCode == 200 {
-        log.Println("Offsets deleted successfully")
-        return true
-    } else {
-        log.Println("Response Status Code:", resp.StatusCode)
-        log.Println("Error deleting offsets")
-        return false
-    }
+func handleDeleteOffsets(c *cli.Context) error {
+	log.Println("***** Delete offsets from the sink connector *****")
+	log.Println("Are you sure you want to continue? (y/n): ")
+	var userInput string
+	fmt.Scanln(&userInput)
+	if userInput != "y" {
+		log.Println("Exiting...")
+		return nil
+	} else {
+		log.Println("Continuing...")
+	}
+	// Call a REST DELETE API to delete offsets from the sink connector
+	var deleteOffsetsUrl = getServerUrl(DELETE_OFFSETS, c)
+	log.Println("Sending request to URL: " + deleteOffsetsUrl)
+	_, err := request("DELETE", deleteOffsetsUrl, nil)
+	if err == nil {
+		log.Println("Deletion successful")
+	}
+	return err
 }
 
-func handleDeleteSchemaHistory(c *cli.Context) bool {
-    log.Println("***** Delete schema history from the sink connector *****")
-    log.Println("Are you sure you want to continue? (y/n): ")
-    var userInput string
-    fmt.Scanln(&userInput)
-    if userInput != "y" {
-        log.Println("Exiting...")
-        return false
-    } else {
-        log.Println("Continuing...")
-    }
-    // Call a REST DELETE API to delete offsets from the sink connector
-    var deleteOffsetsUrl = getServerUrl(DELETE_SCHEMA_HISTORY, c)
-    log.Println("Sending request to URL: " + deleteOffsetsUrl)
-    resp := getHTTPDeleteCall(deleteOffsetsUrl)
-    time.Sleep(5 * time.Second)
-    if resp.StatusCode == 200 {
-        log.Println("Schema history deleted successfully")
-        return true
-    } else {
-        log.Println("Response Status Code:", resp.StatusCode)
-        log.Println("Error deleting schema history")
-        return false
-    }
+func handleDeleteSchemaHistory(c *cli.Context) error {
+	log.Println("***** Delete schema history from the sink connector *****")
+	log.Println("Are you sure you want to continue? (y/n): ")
+	var userInput string
+	fmt.Scanln(&userInput)
+	if userInput != "y" {
+		log.Println("Exiting...")
+		return nil
+	} else {
+		log.Println("Continuing...")
+	}
+	// Call a REST DELETE API to delete offsets from the sink connector
+	var deleteOffsetsUrl = getServerUrl(DELETE_SCHEMA_HISTORY, c)
+	log.Println("Sending request to URL: " + deleteOffsetsUrl)
+	_, err := request("DELETE", deleteOffsetsUrl, nil)
+	if err == nil {
+		log.Println("Deletion successful")
+	}
+	return err
 }
 
-func handleUpdateLsn(c *cli.Context) bool {
+func handleUpdateLsn(c *cli.Context) error {
 	var lsnPosition = c.String("lsn")
 	log.Println("***** lsn position:", lsnPosition+"   *****")
 	log.Println("Are you sure you want to continue? (y/n): ")
@@ -309,7 +294,7 @@ func handleUpdateLsn(c *cli.Context) bool {
 	fmt.Scanln(&userInput)
 	if userInput != "y" {
 		log.Println("Exiting...")
-		return false
+		return nil
 	} else {
 		log.Println("Continuing...")
 	}
@@ -317,37 +302,30 @@ func handleUpdateLsn(c *cli.Context) bool {
 	// Step1: Stop replication
 	log.Println("Stopping replication...")
 	var stopUrl = getServerUrl(STOP_REPLICATION, c)
-	resp := getHTTPCall(stopUrl)
+	if _, err := request("GET", stopUrl, nil); err != nil {
+		return err
+	}
 	time.Sleep(5 * time.Second)
 
-	// Step2: Update binlog position
-	log.Println("Updating lsn position..")
-	var updateLsnBody = UpdateLsn{Lsn: lsnPosition}
-	var postBody, _ = json.Marshal(updateLsnBody)
-	var requestOptions_copy = requestOptions
-	// Add data to JSON field
-	requestOptions_copy.JSON = string(postBody)
-	var serverUrl = getServerUrl(UPDATE_LSN, c)
-	resp, err := grequests.Post(serverUrl, requestOptions_copy)
-	log.Println(resp.String())
-	if err != nil {
-		log.Println(err)
-		log.Println("Create request failed for Github API")
+	if _, err := request("POST", getServerUrl(UPDATE_LSN, c), UpdateLsn{Lsn: lsnPosition}); err != nil {
+		return fmt.Errorf("replication stopped, LSN update failed: %w", err)
 	}
 
-	// Step3: Start replication
 	time.Sleep(10 * time.Second)
-	var startUrl = getServerUrl(START_REPLICATION, c)
-	resp1 := getHTTPCall(startUrl)
-	log.Println(resp1.String())
-	return true
+	response, err := request("GET", getServerUrl(START_REPLICATION, c), nil)
+	if err != nil {
+		return err
+	}
+	log.Println(response)
+	return nil
 }
 
-/**
+/*
+*
 Function to handle update binlog action
 which is used to set binlog file/position and gtids
 */
-func handleUpdateBinLogAction(c *cli.Context) bool {
+func handleUpdateBinLogAction(c *cli.Context) error {
 	var binlogFile = c.String("binlog_file")
 	var binlogPos = c.String("binlog_position")
 	var gtid = c.String("gtid")
@@ -356,69 +334,30 @@ func handleUpdateBinLogAction(c *cli.Context) bool {
 	var sourceUsername = c.String("source_username")
 	var sourcePassword = c.String("source_password")
 
-	if gtid == "" {
-		// If gtid is empty, then a valid binlog file and position
-		// needs to be passed.
-		//if binlogPos == "" || binlogFile == "" {
-		//	log.Println(" ****** A Valid binlog position/file or GTID set is required")
-		//	cli.ShowCommandHelp(c, UPDATE_BINLOG_COMMAND)
-		//	return false
-		//} else if sourceHost == "" || sourcePort == "" || sourceUsername == "" || sourcePassword == "" {
-		//	log.Println(" ****** A Valid source host/port/username/password is required")
-		//	cli.ShowCommandHelp(c, UPDATE_BINLOG_COMMAND)
-		//	return false
-		//}
-	}
 	log.Println("***** binlog file: ", binlogFile+"   *****")
 	log.Println("***** binlog position:", binlogPos+"   *****")
 	log.Println("*****  GTID:", gtid+"   *****")
 	log.Println("*****  Source Host:", sourceHost+"   *****")
 	log.Println("*****  Source Port:", sourcePort+"   *****")
 	log.Println("*****  Source Username:", sourceUsername+"   *****")
-	log.Println("*****  Source Password:", sourcePassword+"   *****")
 
 	log.Println("Are you sure you want to continue? (y/n): ")
 	var userInput string
 	fmt.Scanln(&userInput)
 	if userInput != "y" {
 		log.Println("Exiting...")
-		return false
+		return nil
 	} else {
 		log.Println("Continuing...")
 	}
 
-	//// Step1: Stop replication
-	//log.Println("Stopping replication...")
-	//var stopUrl = getServerUrl(STOP_REPLICATION, c)
-	//resp := getHTTPCall(stopUrl)
-	//time.Sleep(5 * time.Second)
-
 	// Step2: Update binlog position
 	log.Println("Updating binlog file/position and gtids...")
 	var updateBinLogBody = UpdateBinLog{File: binlogFile, Position: binlogPos, Gtid: gtid, SourceHost: sourceHost, SourcePort: sourcePort, SourceUser: sourceUsername, SourcePassword: sourcePassword}
-	var postBody, _ = json.Marshal(updateBinLogBody)
-	var requestOptions_copy = requestOptions
-	// Add data to JSON field
-	requestOptions_copy.JSON = string(postBody)
-	var serverUrl = getServerUrl(UPDATE_BINLOG, c)
-	resp, err := grequests.Post(serverUrl, requestOptions_copy)
-	if resp.StatusCode == 400 {
-		log.Println("***** Error: Replication is running, please stop it first ******")
-		log.Println("***** Use stop_replica command to stop replication ******")
-		log.Println("***** After change_replication_source is successful, use start_replica to start replication *******")
-		return false
-	}
-
-	log.Println(resp.String())
+	response, err := request("POST", getServerUrl(UPDATE_BINLOG, c), updateBinLogBody)
 	if err != nil {
-		log.Println(err)
-		log.Println("Create request failed")
+		return fmt.Errorf("check that replication is stopped: %w", err)
 	}
-	//
-	//// Step3: Start replication
-	//time.Sleep(10 * time.Second)
-	//var startUrl = getServerUrl(START_REPLICATION, c)
-	//resp1 := getHTTPCall(startUrl)
-	//log.Println(resp1.String())
-	return true
+	log.Println(response)
+	return nil
 }

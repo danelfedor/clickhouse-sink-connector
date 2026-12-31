@@ -1,34 +1,59 @@
 package main
 
 import (
-	"github.com/stretchr/testify/assert"
-	"github.com/urfave/cli"
+	"encoding/json"
+	"flag"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli"
 )
 
 func TestGetServerUrl(t *testing.T) {
-	var c = cli.Context{
-		App:     cli.NewApp(),
-		Command: cli.Command{},
-	}
-	c.App.Flags = []cli.Flag{
-		cli.StringFlag{
-			Name:     "host",
-			Usage:    "Host server address of sink connector",
-			Required: false,
-		},
-		cli.StringFlag{
-			Name:     "port",
-			Usage:    "Port of sink connector",
-			Required: false,
-		},
-		cli.BoolFlag{
-			Name:     "secure",
-			Usage:    "If true, then use https, else http",
-			Required: false,
-		},
-	}
-	//var c = cli.NewContext(nil, nil, nil)
-	var serverUrl = getServerUrl("start", &c)
-	assert.Equal(t, "http://localhost:7000/start_replica", serverUrl, "they should be equal")
+	flags := flag.NewFlagSet("connector", flag.ContinueOnError)
+	flags.String("host", "", "")
+	flags.String("port", "", "")
+	flags.Bool("secure", false, "")
+	c := cli.NewContext(cli.NewApp(), flags, nil)
+	require.Equal(t, "http://localhost:7000/start", getServerUrl(START_REPLICATION, c))
+	require.NoError(t, flags.Parse([]string{"--secure", "--host", "replica", "--port", "9001"}))
+	require.Equal(t, "https://replica:9001/status", getServerUrl(STATUS, c))
+}
+
+func TestRequestTruncatedBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		w.Write([]byte("partial"))
+	}))
+	defer server.Close()
+	_, err := request("GET", server.URL, nil)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			var data UpdateLsn
+			if json.NewDecoder(r.Body).Decode(&data) != nil || data.Lsn != "123" {
+				t.Error("unexpected LSN request")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.ContentLength > 0 {
+			t.Error("unexpected request body")
+		}
+		w.Write([]byte("ok"))
+	}))
+	_, err := request("POST", server.URL, UpdateLsn{Lsn: "123"})
+	require.ErrorContains(t, err, "400")
+	result, err := request("GET", server.URL, nil)
+	require.NoError(t, err)
+	require.Equal(t, "ok", result)
+	server.Close()
+	_, err = request("POST", server.URL, UpdateLsn{Lsn: "123"})
+	require.Error(t, err)
 }
