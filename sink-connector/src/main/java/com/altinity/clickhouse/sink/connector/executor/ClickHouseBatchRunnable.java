@@ -90,7 +90,7 @@ public class ClickHouseBatchRunnable implements Runnable {
 
     // Function to check if we have already stored a ClickHouseConnection
     // in the databaseToConnectionMap.
-    private Connection getClickHouseConnection(String databaseName) {
+    Connection getClickHouseConnection(String databaseName) {
         if (this.databaseToConnectionMap.containsKey(databaseName)) {
             return this.databaseToConnectionMap.get(databaseName);
         }
@@ -286,7 +286,7 @@ public class ClickHouseBatchRunnable implements Runnable {
      * @param topicName
      * @param records
      */
-    private boolean processRecordsByTopic(String topicName, List<ClickHouseStruct> records) throws Exception {
+    boolean processRecordsByTopic(String topicName, List<ClickHouseStruct> records) throws Exception {
 
         boolean result = false;
         //The user parameter will override the topic mapping to table.
@@ -306,6 +306,7 @@ public class ClickHouseBatchRunnable implements Runnable {
             return false;
         }
 
+        DbKafkaOffsetWriter offsetWriter = DbKafkaOffsetWriter.prepareIfEnabled(config, dbCredentials, databaseName, databaseConn);
         DbWriter writer = getDbWriterForTable(topicName, tableName, databaseName, firstRecord, databaseConn);
         if (writer == null) {
             log.error("No writer for {}.{}", databaseName, tableName);
@@ -346,13 +347,8 @@ public class ClickHouseBatchRunnable implements Runnable {
             return false;
         }
 
-        if (this.config.getBoolean(ClickHouseSinkConnectorConfigVariables.ENABLE_KAFKA_OFFSET.toString())) {
-            log.info("***** KAFKA OFFSET MANAGEMENT ENABLED *****");
-            DbKafkaOffsetWriter dbKafkaOffsetWriter = new DbKafkaOffsetWriter(dbCredentials.getHostName(),
-                    dbCredentials.getPort(), writer.getDatabaseName(),
-                    "topic_offset_metadata", dbCredentials.getUserName(), dbCredentials.getPassword(),
-                    this.config, databaseConn);
-            dbKafkaOffsetWriter.insertTopicOffsetMetadata(partitionToOffsetMap);
+        if (offsetWriter != null) {
+            offsetWriter.insertTopicOffsetMetadata(partitionToOffsetMap);
         }
 
         return result;

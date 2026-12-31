@@ -96,42 +96,41 @@ public class DBMetadata {
         }
     }
 
+    private static String engineColumns(String engine, boolean replicated) {
+        int open = engine.indexOf('(');
+        if (open < 0) {
+            return "";
+        }
+        String arguments = engine.substring(open + 1).trim();
+        if (replicated && arguments.startsWith("'")) {
+            // Strip the two string literals before looking for delimiters in the column list.
+            arguments = arguments.replaceFirst("^'[^']*'\\s*,\\s*'[^']*'\\s*,?\\s*", "");
+        }
+        int end = arguments.indexOf(')');
+        if (end <= 0) {
+            return "";
+        }
+        String columns = arguments.substring(0, end).replace("`", "").trim();
+        return replicated ? columns.replaceAll("\\s*,\\s*", ",") : columns;
+    }
+
     public MutablePair<TABLE_ENGINE, String> getEngineFromResponse(String response) {
         MutablePair<TABLE_ENGINE, String> result = new MutablePair<>();
-
         String engine = response.trim();
-        boolean replicated = engine.startsWith(TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.engine);
-        if (replicated || engine.startsWith(TABLE_ENGINE.REPLACING_MERGE_TREE.engine)) {
+        String family = engine.split("[\\s(]", 2)[0];
+        boolean replicated = family.startsWith("Replicated");
+        if (family.equals("ReplicatedReplacingMergeTree") || family.equals("ReplacingMergeTree")) {
             result.left = replicated ? TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE : TABLE_ENGINE.REPLACING_MERGE_TREE;
-            // Some servers return only the engine name. Preserve the connector default in that case.
-            result.right = "_version";
-            String prefix = replicated ? REPLICATED_REPLACING_MERGE_TREE_VER_PREFIX : REPLACING_MERGE_TREE_VER_PREFIX;
-            if (engine.startsWith(prefix)) {
-                String arguments = engine.substring(prefix.length()).trim();
-                if (replicated && arguments.startsWith("'")) {
-                    // Skip the quoted path and replica name, which may themselves contain commas.
-                    arguments = arguments.replaceFirst("^'[^']*'\\s*,\\s*'[^']*'\\s*,?\\s*", "");
-                }
-                int end = arguments.indexOf(')');
-                if (end > 0) {
-                    String columns = arguments.substring(0, end).replace("`", "").trim();
-                    result.right = replicated ? columns.replaceAll("\\s*,\\s*", ",") : columns;
-                }
-            }
-        } else if (engine.startsWith(COLLAPSING_MERGE_TREE_SIGN_PREFIX)
-                || engine.startsWith(TABLE_ENGINE.REPLICATED_COLLAPSING_MERGE_TREE.engine + "(")) {
-            result.left = engine.startsWith("Replicated") ? TABLE_ENGINE.REPLICATED_COLLAPSING_MERGE_TREE
-                    : TABLE_ENGINE.COLLAPSING_MERGE_TREE;
-            String arguments = engine.substring(engine.indexOf('(') + 1, engine.indexOf(')'));
-            result.right = arguments.substring(arguments.lastIndexOf(',') + 1).replace("`", "").trim();
-        } else if (engine.startsWith(TABLE_ENGINE.REPLICATED_MERGE_TREE.engine)) {
-            result.left = TABLE_ENGINE.REPLICATED_MERGE_TREE;
-        } else if (engine.contains(TABLE_ENGINE.MERGE_TREE.engine)) {
-            result.left = TABLE_ENGINE.MERGE_TREE;
+            String columns = engine.startsWith(family + "(") ? engineColumns(engine, replicated) : "";
+            result.right = columns.isEmpty() ? "_version" : columns;
+        } else if (family.equals("ReplicatedCollapsingMergeTree") || family.equals("CollapsingMergeTree")) {
+            result.left = replicated ? TABLE_ENGINE.REPLICATED_COLLAPSING_MERGE_TREE : TABLE_ENGINE.COLLAPSING_MERGE_TREE;
+            result.right = engineColumns(engine, replicated);
+        } else if (family.endsWith("MergeTree")) {
+            result.left = replicated ? TABLE_ENGINE.REPLICATED_MERGE_TREE : TABLE_ENGINE.MERGE_TREE;
         } else {
             result.left = TABLE_ENGINE.DEFAULT;
         }
-
         return result;
     }
 

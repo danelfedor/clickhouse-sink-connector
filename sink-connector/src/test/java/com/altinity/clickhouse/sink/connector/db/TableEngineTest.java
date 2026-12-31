@@ -30,6 +30,18 @@ class TableEngineTest {
     }
 
     @Test
+    void detectsReplicationFromEngineNameAndIgnoresDelimitersInKeeperPaths() {
+        var metadata = new DBMetadata();
+        for (String engine : new String[]{"ReplicatedSummingMergeTree", "ReplicatedAggregatingMergeTree"}) {
+            Assert.assertTrue(metadata.getEngineFromResponse(engine + "('/path','replica')").left.isReplicated());
+        }
+        Assert.assertEquals("sign", metadata.getEngineFromResponse(
+                "ReplicatedCollapsingMergeTree('/p(a,b)','r', sign) ORDER BY (id)").right);
+        Assert.assertEquals("_version", metadata.getEngineFromResponse(
+                "ReplacingMergeTree ORDER BY (id)").right);
+    }
+
+    @Test
     public void testGetEngineFromResponse() {
 
         String replacingMergeTree = "ReplacingMergeTree(ver) PRIMARY KEY dept_no ORDER BY dept_no SETTINGS index_granularity = 8192";

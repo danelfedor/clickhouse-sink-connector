@@ -1,6 +1,7 @@
 package com.altinity.clickhouse.sink.connector.db;
 
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
+import com.altinity.clickhouse.sink.connector.model.DBCredentials;
 import org.apache.kafka.common.TopicPartition;
 
 import java.sql.*;
@@ -8,6 +9,8 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED;
+import static com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables.ENABLE_KAFKA_OFFSET;
+import static com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables.KAFKA_OFFSET_METADATA_TABLE;
 import static com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants.*;
 
 public class DbKafkaOffsetWriter extends BaseDbWriter {
@@ -15,6 +18,17 @@ public class DbKafkaOffsetWriter extends BaseDbWriter {
     private final String table;
     private final String tableName;
     private final boolean replicated;
+
+    /** Check the offset destination before any business rows are written, especially for keyless tables. */
+    public static DbKafkaOffsetWriter prepareIfEnabled(ClickHouseSinkConnectorConfig config, DBCredentials credentials,
+                                                        String database, Connection connection) {
+        if (!config.getBoolean(ENABLE_KAFKA_OFFSET.toString())) {
+            return null;
+        }
+        return new DbKafkaOffsetWriter(credentials.getHostName(), credentials.getPort(), database,
+                config.getString(KAFKA_OFFSET_METADATA_TABLE.toString()), credentials.getUserName(),
+                credentials.getPassword(), config, connection);
+    }
 
     public DbKafkaOffsetWriter(
             String hostName,
@@ -38,8 +52,11 @@ public class DbKafkaOffsetWriter extends BaseDbWriter {
     public void createOffsetTable() {
         Connection connection = getConnection();
         try {
-            if (replicated && hasReplicatedOffsetTable(connection)) {
-                return;
+            if (replicated) {
+                if (hasReplicatedOffsetTable(connection)) {
+                    return;
+                }
+                DBMetadata.requireReplicatedDatabase(connection, connection.getSchema());
             }
             String ddl = replicated ? REPLICATED_OFFSET_TABLE_CREATE_SQL : OFFSET_TABLE_CREATE_SQL;
             try (Statement statement = connection.createStatement()) {
