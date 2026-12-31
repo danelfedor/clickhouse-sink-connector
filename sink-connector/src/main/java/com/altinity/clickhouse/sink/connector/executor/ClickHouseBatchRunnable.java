@@ -95,14 +95,16 @@ public class ClickHouseBatchRunnable implements Runnable {
             return this.databaseToConnectionMap.get(databaseName);
         }
 
-        // Create database if it doesnt exist.
-        String systemJdbcUrl = BaseDbWriter.getConnectionString(this.dbCredentials.getHostName(),
-                this.dbCredentials.getPort(), "system");
-        try (Connection systemConn = BaseDbWriter.createConnection(systemJdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME,
-                dbCredentials.getUserName(), dbCredentials.getPassword(), BaseDbWriter.SYSTEM_DB, config)) {
-            new DBMetadata().executeDDLQuery(systemConn, "CREATE DATABASE IF NOT EXISTS " + databaseName);
-        } catch (SQLException e) {
-            log.error("Error creating database {}", databaseName, e);
+        // A local CREATE DATABASE would silently create an Atomic database on just this node.
+        if (!config.getBoolean(ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED.toString())) {
+            String systemJdbcUrl = BaseDbWriter.getConnectionString(this.dbCredentials.getHostName(),
+                    this.dbCredentials.getPort(), "system");
+            try (Connection systemConn = BaseDbWriter.createConnection(systemJdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME,
+                    dbCredentials.getUserName(), dbCredentials.getPassword(), BaseDbWriter.SYSTEM_DB, config)) {
+                new DBMetadata().executeDDLQuery(systemConn, "CREATE DATABASE IF NOT EXISTS " + databaseName);
+            } catch (SQLException e) {
+                log.error("Error creating database {}", databaseName, e);
+            }
         }
 
         String jdbcUrl = BaseDbWriter.getConnectionString(this.dbCredentials.getHostName(),
@@ -347,14 +349,10 @@ public class ClickHouseBatchRunnable implements Runnable {
         if (this.config.getBoolean(ClickHouseSinkConnectorConfigVariables.ENABLE_KAFKA_OFFSET.toString())) {
             log.info("***** KAFKA OFFSET MANAGEMENT ENABLED *****");
             DbKafkaOffsetWriter dbKafkaOffsetWriter = new DbKafkaOffsetWriter(dbCredentials.getHostName(),
-                    dbCredentials.getPort(), dbCredentials.getDatabase(),
+                    dbCredentials.getPort(), writer.getDatabaseName(),
                     "topic_offset_metadata", dbCredentials.getUserName(), dbCredentials.getPassword(),
                     this.config, databaseConn);
-            try {
-                dbKafkaOffsetWriter.insertTopicOffsetMetadata(partitionToOffsetMap);
-            } catch (SQLException e) {
-                log.error("Error persisting offsets to CH", e);
-            }
+            dbKafkaOffsetWriter.insertTopicOffsetMetadata(partitionToOffsetMap);
         }
 
         return result;

@@ -30,6 +30,16 @@ public class MySQLDDLParserService implements DDLParserService {
     private ClickHouseSinkConnectorConfig config;
 
     private BaseDbWriter writer;
+    private String targetDatabase;
+    private String copySource;
+
+    public String getTargetDatabase() {
+        return targetDatabase;
+    }
+
+    public String getCopySource() {
+        return copySource;
+    }
     @Inject
     public MySQLDDLParserService() {
 
@@ -62,6 +72,8 @@ public class MySQLDDLParserService implements DDLParserService {
         MySqlDDLParserListenerImpl listener = new MySqlDDLParserListenerImpl(writer, parsedQuery, tableName, databaseName, config);
         ParseTreeWalker walker = new ParseTreeWalker();
         walker.walk(listener, parser.root());
+        targetDatabase = listener.databaseName;
+        copySource = listener.copySource;
 
         return clickHouseResult;
     }
@@ -82,6 +94,8 @@ public class MySQLDDLParserService implements DDLParserService {
         MySqlDDLParserListenerImpl listener = new MySqlDDLParserListenerImpl(writer, parsedQuery, tableName, databaseName, this.config);
         ParseTreeWalker walker = new ParseTreeWalker();
         walker.walk(listener, parser.root());
+        targetDatabase = listener.databaseName;
+        copySource = listener.copySource;
 
 
         isDropOrTruncate.set(isDropOrTruncateStatement(tokens));

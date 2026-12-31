@@ -15,38 +15,30 @@ public class ConfigLoader {
                 .getClassLoader()
                 .getResourceAsStream(resourceFileName);
 
-        Map<String, Object> yamlFile = new Yaml().load(fis);
-
-
-        final Properties props = new Properties();
-
-        for (Map.Entry<String, Object> entry : yamlFile.entrySet()) {
-            if(entry.getValue() instanceof Integer) {
-                props.setProperty(entry.getKey(), Integer.toString((Integer) entry.getValue()));
-            } else {
-                String value = (String) entry.getValue();
-                props.setProperty(entry.getKey(), value.replace("\"", ""));
-            }
-        }
-
-        return props;
+        return readProperties(fis);
     }
+
     public Properties loadFromFile(String fileName) throws FileNotFoundException {
-        InputStream fis  = new FileInputStream(fileName);
-        Map<String, Object> yamlFile = new Yaml().load(fis);
+        return readProperties(new FileInputStream(fileName));
+    }
 
-
-        final Properties props = new Properties();
-
-        for (Map.Entry<String, Object> entry : yamlFile.entrySet()) {
-            if(entry.getValue() instanceof Integer) {
-                props.setProperty(entry.getKey(), Integer.toString((Integer) entry.getValue()));
-            } else {
-                String value = (String) entry.getValue();
-                props.setProperty(entry.getKey(), value.replace("\"", ""));
-            }
+    private Properties readProperties(InputStream input) {
+        try (input) {
+            Map<String, Object> yamlFile = new Yaml().load(input);
+            Properties props = new Properties();
+            yamlFile.forEach((key, value) -> {
+                // YAML permits both true and "true" for connector flags.
+                if (value instanceof Boolean || value instanceof Number) {
+                    props.setProperty(key, value.toString());
+                } else if (value instanceof String text) {
+                    props.setProperty(key, text.replace("\"", ""));
+                } else {
+                    throw new IllegalArgumentException("Expected a scalar value for " + key);
+                }
+            });
+            return props;
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
         }
-
-        return props;
     }
 }

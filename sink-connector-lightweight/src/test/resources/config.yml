@@ -31,3 +31,5 @@ enable.snapshot.ddl: "true"
 auto.create.tables: "true"
 metrics.enable: "false"
 database.connectionTimeZone: "America/Chicago"
+# This fixture runs on a standalone Testcontainers server.
+auto.create.tables.replicated: "false"

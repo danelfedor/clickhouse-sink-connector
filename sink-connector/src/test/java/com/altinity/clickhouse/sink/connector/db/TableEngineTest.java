@@ -6,6 +6,21 @@ import org.junit.jupiter.api.Test;
 
 class TableEngineTest {
     @Test
+    void identifiesReplicatedKeylessAndCollapsingTables() {
+        var metadata = new DBMetadata();
+        var keyless = metadata.getEngineFromResponse(
+                "ReplicatedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}') ORDER BY tuple()");
+        Assert.assertEquals(DBMetadata.TABLE_ENGINE.REPLICATED_MERGE_TREE, keyless.left);
+        Assert.assertTrue(keyless.left.isReplicated());
+        Assert.assertNull(keyless.right);
+        var collapsing = metadata.getEngineFromResponse(
+                "ReplicatedCollapsingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', `sign`)");
+        Assert.assertTrue(collapsing.left.isReplicated() && collapsing.left.isCollapsing());
+        Assert.assertEquals("sign", collapsing.right);
+        Assert.assertFalse(metadata.getEngineFromResponse("MergeTree ORDER BY tuple()").left.isReplicated());
+    }
+
+    @Test
     void parsesEscapedMetadataColumns() {
         DBMetadata metadata = new DBMetadata();
         Assert.assertEquals("_version,__is_deleted", metadata.getEngineFromResponse(

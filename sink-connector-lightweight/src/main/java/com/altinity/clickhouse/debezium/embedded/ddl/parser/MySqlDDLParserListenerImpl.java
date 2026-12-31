@@ -36,6 +36,7 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
     Map<String, String> sourceToDestinationMap = new HashMap<>();
 
     String databaseName;
+    String copySource;
 
     BaseDbWriter writer;
 
@@ -106,6 +107,7 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
         }
         newTableName = newTableName.toLowerCase();
         originalTableName = originalTableName.toLowerCase();
+        copySource = newTableName.replace("`", "");
         this.query.append(Constants.CREATE_TABLE).append(" ").append(databaseName).append(".").append(originalTableName).append(" ")
             .append(Constants.AS).append(" ").append(databaseName).append(".").append(newTableName);
     }

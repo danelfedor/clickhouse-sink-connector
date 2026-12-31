@@ -27,6 +27,9 @@ public class ClickHouseAutoCreateTable extends ClickHouseTableOperationsBase{
     public void createNewTable(ArrayList<String> primaryKey, String tableName, String databaseName, Field[] fields,
                                Connection connection, boolean isNewReplacingMergeTree,
                                boolean useReplicatedReplacingMergeTree, String rmtDeleteColumn) throws SQLException {
+        if (useReplicatedReplacingMergeTree) {
+            DBMetadata.requireReplicatedDatabase(connection, databaseName);
+        }
         Map<String, String> colNameToDataTypeMap = this.getColumnNameToCHDataTypeMapping(fields);
         String createTableQuery = this.createTableSyntax(primaryKey, tableName, databaseName, fields, colNameToDataTypeMap,
                 isNewReplacingMergeTree, useReplicatedReplacingMergeTree, rmtDeleteColumn);

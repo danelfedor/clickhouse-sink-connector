@@ -72,4 +72,7 @@ fi
 if [[ $mode == --local ]]; then
     CLICKHOUSE_PASSWORD="$ch_password" MYSQL_PASSWORD="$mysql_password" \
         java -cp "${jars[0]}" scripts/LocalClickHouseCheck.java
+    if [[ -n ${CLICKHOUSE_REPLICA_HTTP_PORT:-} ]]; then
+        CLICKHOUSE_PASSWORD="$ch_password" java -cp "${jars[0]}" scripts/ReplicatedClickHouseCheck.java
+    fi
 fi

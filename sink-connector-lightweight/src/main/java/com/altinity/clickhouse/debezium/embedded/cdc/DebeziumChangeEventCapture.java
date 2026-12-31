@@ -91,18 +91,31 @@ public class DebeziumChangeEventCapture {
     public void setupDebeziumEventCapture(Properties props, DebeziumRecordParserService debeziumRecordParserService,
                                           ClickHouseSinkConnectorConfig config) throws IOException, ClassNotFoundException {
 
-        DBCredentials dbCredentials = parseDBConfiguration(config);
-        systemDbConnection  = setSystemDbConnection(dbCredentials, config);
-
-        try {
-            this.debeziumJdbcStorageOperations.createDatabaseForDebeziumStorage(systemDbConnection, props);
-        } catch (SQLException e) {
-            log.error("Error creating Debezium storage database", e);
+        boolean replicated = config.getBoolean(ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED.toString());
+        DebeziumJdbcStorageOperations.configureStorage(props, replicated);
+        Class.forName("com.clickhouse.jdbc.ClickHouseDriver");
+        if (replicated) {
+            try {
+                DebeziumJdbcStorageOperations.validateReplicatedStorage(props);
+            } catch (SQLException failure) {
+                throw new ConnectException("Cannot validate replicated Debezium storage", failure);
+            }
         }
 
-        // This is required for Debezium JDBC storage to identify the clickhouse driver.
-        // when it's bundled as a shaded JAR.
-        Class chDriver = Class.forName("com.clickhouse.jdbc.ClickHouseDriver");
+        DBCredentials dbCredentials = parseDBConfiguration(config);
+        systemDbConnection = setSystemDbConnection(dbCredentials, config);
+        if (!replicated && ReplicatedJdbcStorage.OFFSET.usesClickHouse(props)) {
+            try {
+                debeziumJdbcStorageOperations.createDatabaseForDebeziumStorage(systemDbConnection, props);
+            } catch (SQLException e) {
+                log.error("Error creating Debezium storage database", e);
+            }
+        }
+
+        // Validate replica prerequisites before starting any writer. Reuse the writer on retries.
+        if (executor == null && singleThreadedWriter == null) {
+            setupProcessingThread(config);
+        }
         // Create the engine with this configuration ...
         try {
             DebeziumEngine.Builder<ChangeEvent<SourceRecord, SourceRecord>> changeEventBuilder = DebeziumEngine.create(Connect.class);
@@ -152,19 +165,13 @@ public class DebeziumChangeEventCapture {
                                 public void connectorStarted() {
                                     ReplicationStatusSingleton.getInstance().setIsReplicationRunning(true);
                                     log.debug("Connector started");
-                                    // Create view.
-                                    try {
-                                        DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
-                                        debeziumJdbcStorageOperations.createViewForShowReplicaStatus(systemDbConnection, config, props);
-                                    } catch(Exception e) {
-                                        log.error("Error creating view for replica status", e);
-                                    }
-
-                                    try {
-                                        DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
-                                        debeziumJdbcStorageOperations.createSchemaHistoryTable(systemDbConnection, props);
-                                    } catch(Exception e) {
-                                        log.error("Error creating schema history table", e);
+                                    // JdbcSchemaHistory owns creation on its configured JDBC endpoint.
+                                    if (ReplicatedJdbcStorage.OFFSET.usesClickHouse(props)) {
+                                        try {
+                                            debeziumJdbcStorageOperations.createViewForShowReplicaStatus(systemDbConnection, config, props);
+                                        } catch (Exception e) {
+                                            log.error("Error creating view for replica status", e);
+                                        }
                                     }
                                 }
 
@@ -230,8 +237,12 @@ public class DebeziumChangeEventCapture {
 
         // Start debezium event loop if its requested from REST API.
         if(!config.getBoolean(ClickHouseSinkConnectorConfigVariables.SKIP_REPLICA_START.toString()) || forceStart) {
-            this.setupProcessingThread(config);
-            setupDebeziumEventCapture(props, debeziumRecordParserService, config);
+            try {
+                setupDebeziumEventCapture(props, debeziumRecordParserService, config);
+            } catch (IOException | ClassNotFoundException | RuntimeException failure) {
+                Metrics.stop();
+                throw failure;
+            }
         } else {
             log.info(ClickHouseSinkConnectorConfigVariables.SKIP_REPLICA_START.toString() + " variable set to true, Replication is skipped, use sink-connector-client to start replication");
         }
@@ -314,6 +325,19 @@ public class DebeziumChangeEventCapture {
 
         while(true) {
             try {
+                if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED.toString())
+                        && clickHouseQuery.toString().startsWith("CREATE TABLE")) {
+                    String target = mySQLDDLParserService.getTargetDatabase();
+                    DBMetadata.requireReplicatedDatabase(writer.getConnection(), target);
+                    // CREATE TABLE ... AS inherits the source table's engine.
+                    String copySource = mySQLDDLParserService.getCopySource();
+                    if (copySource != null) {
+                        var engine = new DBMetadata().getTableEngineUsingSystemTables(writer.getConnection(), target, copySource).left;
+                        if (engine == null || !engine.isReplicated()) {
+                            throw new SQLException("Cannot copy a non-replicated table: " + target + "." + copySource);
+                        }
+                    }
+                }
                 executeDDL(clickHouseQuery.toString(), writer);
                 if (!synchronous) {
                     DebeziumOffsetManagement.acknowledgeRecords(recordCommitter, cdcRecord, lastRecordInBatch);

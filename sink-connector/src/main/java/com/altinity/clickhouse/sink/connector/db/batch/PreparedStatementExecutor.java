@@ -132,7 +132,7 @@ public class PreparedStatementExecutor {
                 break;
 
             case CDC_RECORD_STATE_BOTH:
-                if (record.getBeforeStruct() != null && engine != null && (engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE.getEngine()) ||
+                if (record.getBeforeStruct() != null && engine != null && (engine.isCollapsing() ||
                         engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE.getEngine()) ||
                         engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine()))) {
                     insertPreparedStatement(entry.getKey().right, ps, record.getBeforeModifiedFields(), record, record.getBeforeStruct(),
@@ -257,7 +257,7 @@ public class PreparedStatementExecutor {
 
         // Sign column.
         //String signColumn = this.config.getString(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_TABLE_SIGN_COLUMN);
-        if(engine == DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE &&
+        if(engine != null && engine.isCollapsing() &&
                 signColumn != null)
             if (columnNameToDataTypeMap.containsKey(signColumn) && columnNameToIndexMap.containsKey(signColumn)) {
                 int signColumnIndex = columnNameToIndexMap.get(signColumn);

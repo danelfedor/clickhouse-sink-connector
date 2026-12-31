@@ -39,36 +39,38 @@ public class DebeziumJdbcStorageOperations {
 
     public DebeziumJdbcStorageOperations() {
         this.debeziumOffsetStorage = new DebeziumOffsetStorage();
-
-
     }
+
+    /** Prepare ClickHouse JDBC table templates without touching the database. */
+    public static void configureStorage(Properties props, boolean replicated) {
+        if (replicated) {
+            for (ReplicatedJdbcStorage store : ReplicatedJdbcStorage.values()) {
+                store.configure(props);
+            }
+        }
+    }
+
+    public static void validateReplicatedStorage(Properties props) throws SQLException {
+        for (ReplicatedJdbcStorage store : ReplicatedJdbcStorage.values()) {
+            store.validate(props);
+        }
+    }
+
     /**
      * Function to create database for Debezium storage.
      * @param props
      */
     void createDatabaseForDebeziumStorage(Connection conn, Properties props) throws SQLException {
 
-        Pair<String, String> tableNameDatabaseName = getDebeziumOffsetStorageDatabaseName(props);
-        String databaseName = tableNameDatabaseName.getRight();
-
+        String configuredName = props.getProperty(JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX
+                + JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
+        if (configuredName == null || !configuredName.contains(".")) {
+            return;
+        }
+        String databaseName = splitTableName(configuredName).getRight();
         String createDbQuery = String.format("create database if not exists %s", databaseName);
         log.info("CREATING DEBEZIUM STORAGE Database: " + createDbQuery);
         new DBMetadata().executeDDLQuery(conn, createDbQuery);
-    }
-
-    void createSchemaHistoryTable(Connection conn, Properties props) {
-        String createSchemaHistoryTable = props.getProperty(JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX + JdbcSchemaHistoryConfig.PROP_TABLE_NAME.name());
-        if(createSchemaHistoryTable == null || createSchemaHistoryTable.isEmpty() == true) {
-            log.warn("Skipping creating schema history table as the query was not provided in configuration");
-            return;
-        }
-
-
-        try {
-            new DBMetadata().executeDDLQuery(conn, createSchemaHistoryTable);
-        } catch(Exception e) {
-            log.error("Error creating schema history table", e);
-        }
     }
 
     /**

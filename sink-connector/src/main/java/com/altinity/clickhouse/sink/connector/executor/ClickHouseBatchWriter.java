@@ -248,7 +248,7 @@ public class ClickHouseBatchWriter {
         if (this.config.getBoolean(ClickHouseSinkConnectorConfigVariables.ENABLE_KAFKA_OFFSET.toString())) {
             log.info("***** KAFKA OFFSET MANAGEMENT ENABLED *****");
             DbKafkaOffsetWriter dbKafkaOffsetWriter = new DbKafkaOffsetWriter(dbCredentials.getHostName(),
-                    dbCredentials.getPort(), dbCredentials.getDatabase(),
+                    dbCredentials.getPort(), writer.getDatabaseName(),
                     "topic_offset_metadata", dbCredentials.getUserName(), dbCredentials.getPassword(),
                     this.config, databaseConn);
             dbKafkaOffsetWriter.insertTopicOffsetMetadata(partitionToOffsetMap);

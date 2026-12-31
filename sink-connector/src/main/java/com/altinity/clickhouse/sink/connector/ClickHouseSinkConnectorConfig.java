@@ -287,9 +287,9 @@ public class ClickHouseSinkConnectorConfig extends AbstractConfig {
                 .define(
                         ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED.toString(),
                         Type.BOOLEAN,
-                        false,
+                        true,
                         Importance.HIGH,
-                        "If enabled, ReplicatedReplacingMergeTree tables are created in ClickHouse",
+                        "Require replicated ClickHouse data and offset tables. Disable only for standalone deployments.",
                         CONFIG_GROUP_CONNECTOR_CONFIG,
                         1,
                         ConfigDef.Width.NONE,

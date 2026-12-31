@@ -117,3 +117,17 @@ fractional precision maps to `Time64(p)`. The DDL parser preserves nullability.
 Without source DDL, Debezium MicroTime defaults to `Time64(6)` to retain
 microseconds. The connector needs no MySQL type changes. After fixing
 conversions, replay historical rows that were previously written incorrectly.
+
+## Two-replica checks
+
+Replication now defaults to enabled. Follow [ClickHouse replication](clickhouse_engines.md)
+to provision both the target and JDBC state databases before using the
+connector. Standalone installations must explicitly set
+`auto.create.tables.replicated: false`.
+
+For a two-instance smoke test, set `CLICKHOUSE_REPLICA_HTTP_PORT` to the
+second local instance's HTTP port before running `./check.sh --local`.
+Both instances must share Keeper and shard settings, have different replica
+names, and accept the same test credentials. The test creates a separate
+temporary replicated database, writes data and state on the first instance,
+reads them on the second, and drops only that test database.

@@ -7,9 +7,14 @@ import java.sql.*;
 import java.util.HashMap;
 import java.util.Map;
 
+import static com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED;
+import static com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants.*;
+
 public class DbKafkaOffsetWriter extends BaseDbWriter {
 
     private final String table;
+    private final String tableName;
+    private final boolean replicated;
 
     public DbKafkaOffsetWriter(
             String hostName,
@@ -24,15 +29,48 @@ public class DbKafkaOffsetWriter extends BaseDbWriter {
 
         super(hostName, port, database, userName, password, config, connection);
 
+        this.tableName = tableName;
         this.table = "`" + tableName.replace("`", "``") + "`";
+        this.replicated = config.getBoolean(AUTO_CREATE_TABLES_REPLICATED.toString());
         createOffsetTable();
     }
 
     public void createOffsetTable() {
-        try (Statement statement = getConnection().createStatement()) {
-            statement.execute(String.format(ClickHouseDbConstants.OFFSET_TABLE_CREATE_SQL, table));
+        Connection connection = getConnection();
+        try {
+            if (replicated && hasReplicatedOffsetTable(connection)) {
+                return;
+            }
+            String ddl = replicated ? REPLICATED_OFFSET_TABLE_CREATE_SQL : OFFSET_TABLE_CREATE_SQL;
+            try (Statement statement = connection.createStatement()) {
+                statement.execute(ddl.formatted(table));
+            }
+            // A concurrent creator may have won the CREATE IF NOT EXISTS race.
+            if (replicated && !hasReplicatedOffsetTable(connection)) {
+                throw new IllegalStateException("Cannot verify replication for Kafka offset table " + table);
+            }
         } catch (SQLException e) {
-            throw new IllegalStateException("Failed to create Kafka offset table", e);
+            throw new IllegalStateException("Failed to initialize Kafka offset table " + table, e);
+        }
+    }
+
+    private boolean hasReplicatedOffsetTable(Connection connection) throws SQLException {
+        // Reads and writes use unqualified names, so check the same database as the active JDBC connection.
+        String sql = "SELECT engine FROM system.tables WHERE database = currentDatabase() AND name = ?";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, tableName);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return false;
+                }
+                String engine = rs.getString(1);
+                if (!REPLICATED_OFFSET_ENGINE.equals(engine)) {
+                    throw new IllegalStateException("Kafka offset table " + table + " uses " + engine + ". "
+                            + AUTO_CREATE_TABLES_REPLICATED + "=true requires " + REPLICATED_OFFSET_ENGINE
+                            + ". Migrate the existing table before restarting the connector.");
+                }
+                return true;
+            }
         }
     }
 

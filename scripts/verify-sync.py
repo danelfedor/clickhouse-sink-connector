@@ -218,7 +218,28 @@ def error_info(exc):
     return {"error": type(exc).__name__, "code": code if isinstance(code, int) else None}
 
 
-def verify(source, destination, name, columns, targets, size, full_time=False):
+def replica_status(ch, database, table, engine, required):
+    """Check membership and the local replica's queue, including logs not fetched yet."""
+    status = {"required": required, "ok": False}
+    if not engine.startswith("Replicated"):
+        return dict(status, reason="not_replicated")
+    fields = ("active_replicas", "total_replicas", "is_readonly", "is_session_expired",
+              "queue_size", "log_pointer", "log_max_index")
+    rows = ch.execute(
+        f"SELECT {', '.join(fields)} FROM system.replicas WHERE database=%(db)s AND table=%(table)s",
+        {"db": database, "table": table})
+    if len(rows) != 1:
+        return dict(status, reason="missing_or_ambiguous_replica")
+    status.update(zip(fields, rows[0]))
+    # log_pointer is the next replication log entry to fetch. Both fields can be zero on an empty table.
+    status["ok"] = (status["active_replicas"] == status["total_replicas"] == required
+                    and not status["is_readonly"] and not status["is_session_expired"]
+                    and status["queue_size"] == 0
+                    and (status["log_max_index"] == 0 or status["log_pointer"] > status["log_max_index"]))
+    return status
+
+
+def verify(source, destination, name, columns, targets, size, full_time=False, require_replicas=None):
     result = {"source": source, "destination": destination, "table": name, "ok": False}
     try:
         stage = "source_count"
@@ -258,6 +279,10 @@ def verify(source, destination, name, columns, targets, size, full_time=False):
                 if "time_columns" in result:
                     result["ok"] &= (result["time_matched"] == result["time_rows"] ==
                                      result["time_received"] == result["mysql_rows"])
+            if require_replicas is not None:
+                stage = "replicas"
+                result["replicas"] = replica_status(ch, destination, target, engine, require_replicas)
+                result["ok"] &= result["replicas"]["ok"]
     except Exception as exc:
         result.update(ok=False, stage=stage, **error_info(exc))
     return result
@@ -276,15 +301,21 @@ def main():
     parser.add_argument("--sample-size", type=int, default=32)
     parser.add_argument("--full-time", action="store_true",
                         help="Compare all primary key and TIME tuples. Memory scales with the largest TIME table per worker.")
+    parser.add_argument("--require-replicas", type=int, metavar="N",
+                        help="Require exactly N active replicas per table and a healthy, caught-up local replica")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     if not 1 <= args.workers <= 8 or not 1 <= args.sample_size <= 1024:
         parser.error("workers must be 1..8 and sample-size 1..1024")
+    if args.require_replicas is not None and args.require_replicas < 1:
+        parser.error("--require-replicas must be positive")
     mappings = [item.split(":") for item in args.mapping]
     if any(len(pair) != 2 or not all(pair) for pair in mappings):
         parser.error("each mapping must be SOURCE:TARGET")
     started = time.monotonic()
     report = {"started_at": datetime.now(timezone.utc).isoformat(), "complete": False, "results": []}
+    if args.require_replicas is not None:
+        report["require_replicas"] = args.require_replicas
     results = report["results"]
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         for source, destination in mappings:
@@ -292,7 +323,8 @@ def main():
                 tables, targets = catalog(source, destination)
                 if not tables:
                     raise LookupError("empty database selection")
-                jobs = [pool.submit(verify, source, destination, table, columns, targets, args.sample_size, args.full_time)
+                jobs = [pool.submit(verify, source, destination, table, columns, targets,
+                                    args.sample_size, args.full_time, args.require_replicas)
                         for table, columns in tables.items()]
                 for job in as_completed(jobs):
                     results.append(job.result())

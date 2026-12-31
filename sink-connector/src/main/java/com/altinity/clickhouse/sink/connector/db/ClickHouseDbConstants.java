@@ -42,7 +42,13 @@ public class ClickHouseDbConstants {
 
     public static final String ORDER_BY_TUPLE = "ORDER BY tuple()";
 
-    public static final String OFFSET_TABLE_CREATE_SQL = "CREATE TABLE IF NOT EXISTS %s (`_topic` String, `_partition` UInt64,`_offset` SimpleAggregateFunction(max, UInt64))ENGINE = AggregatingMergeTree ORDER BY (_topic, _partition)";
+    private static final String OFFSET_TABLE_COLUMNS = CREATE_TABLE + " %s (`_topic` String, `_partition` UInt64, "
+            + "`_offset` SimpleAggregateFunction(max, UInt64)) ENGINE = ";
+    private static final String OFFSET_TABLE_ORDER = " ORDER BY (_topic, _partition)";
+    public static final String OFFSET_TABLE_CREATE_SQL = OFFSET_TABLE_COLUMNS + "AggregatingMergeTree" + OFFSET_TABLE_ORDER;
+    public static final String REPLICATED_OFFSET_ENGINE = "ReplicatedAggregatingMergeTree";
+    public static final String REPLICATED_OFFSET_TABLE_CREATE_SQL = OFFSET_TABLE_COLUMNS
+            + REPLICATED_OFFSET_ENGINE + "(" + CLUSTER_STR + ")" + OFFSET_TABLE_ORDER;
 
     public static final String CHECK_DB_EXISTS_SQL = "SELECT name from system.databases where name='%s'";
 

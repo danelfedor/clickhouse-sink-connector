@@ -79,7 +79,7 @@ class LocalClickHouseCheck {
     }
 
     private static void checkWrites(Connection conn, List<Long> ids) throws Exception {
-        var config = new ClickHouseSinkConnectorConfig(Map.of("buffer.max.records", "7"));
+        var config = new ClickHouseSinkConnectorConfig(Map.of("buffer.max.records", "7", "auto.create.tables.replicated", "false"));
         var metadata = new DBMetadata();
         new ClickHouseAutoCreateTable().createNewTable(new ArrayList<>(List.of("id")), "items", DB,
                 ROW.fields().toArray(Field[]::new), conn, true, false, "is_deleted");
@@ -111,13 +111,21 @@ class LocalClickHouseCheck {
     }
 
     private static void checkKeylessAndMetadata(Connection conn) throws Exception {
-        var config = new ClickHouseSinkConnectorConfig(Map.of());
+        var config = new ClickHouseSinkConnectorConfig(Map.of("auto.create.tables.replicated", "false"));
         new ClickHouseAutoCreateTable().createNewTable(null, "keyless_rows", DB, ROW.fields().toArray(Field[]::new),
                 conn, true, false, null);
         try (Statement stmt = conn.createStatement()) {
             stmt.execute("CREATE TABLE keylessXrows (unrelated UInt64) ENGINE=Memory");
             var columns = new DBMetadata().getColumnsDataTypesForTable("keyless_rows", conn, DB, config);
             check(columns.keySet().equals(Set.of("id", "payload")), "Wildcard polluted column metadata");
+            var strict = new DbWriter("127.0.0.1", 8123, DB, "keyless_rows", USER, PASSWORD,
+                    new ClickHouseSinkConnectorConfig(Map.of()), null, conn);
+            try {
+                strict.wasTableMetaDataRetrieved();
+                throw new AssertionError("Replication mode accepted an existing local table");
+            } catch (IllegalStateException expected) {
+                check(expected.getMessage().contains("Expected a replicated engine"), "Unexpected engine validation error");
+            }
             stmt.execute("INSERT INTO keyless_rows VALUES (1,'extra'), (1,'extra')");
             stmt.execute("INSERT INTO keyless_rows VALUES (2,NULL)");
             stmt.execute("OPTIMIZE TABLE keyless_rows FINAL");
@@ -140,7 +148,7 @@ class LocalClickHouseCheck {
     }
 
     private static void checkTimes(Connection conn) throws Exception {
-        var config = new ClickHouseSinkConnectorConfig(Map.of());
+        var config = new ClickHouseSinkConnectorConfig(Map.of("auto.create.tables.replicated", "false"));
         try (Statement stmt = conn.createStatement()) {
             stmt.execute("CREATE TABLE check_times (a Nullable(Time), b Time64(3), c Time64(6)) ENGINE=Memory");
         }

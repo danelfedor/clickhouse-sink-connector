@@ -52,7 +52,7 @@ public class DbKafkaOffsetWriterTest {
                 new ClickHouseSinkConnectorConfig(new HashMap<>()), null, conn);
 
         DbKafkaOffsetWriter dbKafkaOffsetWriter = new DbKafkaOffsetWriter(dbHostName, port, database, "topic_offset_metadata", userName, password,
-                new ClickHouseSinkConnectorConfig(new HashMap<>()), conn);
+                new ClickHouseSinkConnectorConfig(Map.of("auto.create.tables.replicated", "false")), conn);
 
         Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>> queryToRecordsMap = new HashMap<>();
         Map<TopicPartition, Long> result = new HashMap<>();

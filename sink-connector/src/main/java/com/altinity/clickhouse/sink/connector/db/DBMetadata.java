@@ -28,6 +28,8 @@ public class DBMetadata {
 
         REPLICATED_REPLACING_MERGE_TREE("ReplicatedReplacingMergeTree"),
 
+        REPLICATED_MERGE_TREE("ReplicatedMergeTree"),
+        REPLICATED_COLLAPSING_MERGE_TREE("ReplicatedCollapsingMergeTree"),
         MERGE_TREE("MergeTree"),
 
         DEFAULT("default");
@@ -36,6 +38,14 @@ public class DBMetadata {
 
         public String getEngine() {
             return engine;
+        }
+
+        public boolean isReplicated() {
+            return engine.startsWith("Replicated");
+        }
+
+        public boolean isCollapsing() {
+            return this == COLLAPSING_MERGE_TREE || this == REPLICATED_COLLAPSING_MERGE_TREE;
         }
 
         TABLE_ENGINE(String engine) {
@@ -56,28 +66,34 @@ public class DBMetadata {
      */
     public MutablePair<TABLE_ENGINE, String> getTableEngineUsingSystemTables(final Connection conn, final String database,
                                                         final String tableName) {
-        MutablePair<TABLE_ENGINE, String> result = new MutablePair<>();
         try {
-            Connection conn_inner = HikariDbSource.initiateNewConnectionIfClosed(conn, database);
-            try(Statement stmt = conn_inner.createStatement()) {
-                String showSchemaQuery = String.format("select engine_full from system.tables where name='%s' and database='%s'",
-                        tableName, database);
-                ResultSet rs = stmt.executeQuery(showSchemaQuery);
-                if (rs.next()) {
-                    String response =  rs.getString(1);
-                    result = getEngineFromResponse(response);
-                } else {
-                    log.debug("Error: Table not found in system tables:" + tableName + " Database:" + database);
+            Connection active = HikariDbSource.initiateNewConnectionIfClosed(conn, database);
+            String sql = "SELECT engine_full FROM system.tables WHERE database = ? AND name = ?";
+            try (PreparedStatement stmt = active.prepareStatement(sql)) {
+                stmt.setString(1, database);
+                stmt.setString(2, tableName);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    if (rs.next()) {
+                        return getEngineFromResponse(rs.getString(1));
+                    }
                 }
-                rs.close();
-                stmt.close();
-                log.info("getTableEngineUsingSystemTables ResultSet" + rs);
             }
-        } catch(Exception e) {
-            log.debug("getTableEngineUsingSystemTables exception", e);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read engine for " + database + "." + tableName, e);
         }
+        return new MutablePair<>();
+    }
 
-        return result;
+    public static void requireReplicatedDatabase(Connection connection, String database) throws SQLException {
+        try (PreparedStatement stmt = connection.prepareStatement("SELECT engine FROM system.databases WHERE name = ?")) {
+            stmt.setString(1, database);
+            try (ResultSet rows = stmt.executeQuery()) {
+                if (!rows.next() || !"Replicated".equals(rows.getString(1))) {
+                    throw new SQLException("Pre-create a Replicated ClickHouse database for " + database
+                            + " before creating replicated tables");
+                }
+            }
+        }
     }
 
     public MutablePair<TABLE_ENGINE, String> getEngineFromResponse(String response) {
@@ -102,10 +118,14 @@ public class DBMetadata {
                     result.right = replicated ? columns.replaceAll("\\s*,\\s*", ",") : columns;
                 }
             }
-        } else if (engine.startsWith(COLLAPSING_MERGE_TREE_SIGN_PREFIX)) {
-            result.left = TABLE_ENGINE.COLLAPSING_MERGE_TREE;
-            result.right = engine.substring(COLLAPSING_MERGE_TREE_SIGN_PREFIX.length(), engine.indexOf(')'))
-                    .replace("`", "").trim();
+        } else if (engine.startsWith(COLLAPSING_MERGE_TREE_SIGN_PREFIX)
+                || engine.startsWith(TABLE_ENGINE.REPLICATED_COLLAPSING_MERGE_TREE.engine + "(")) {
+            result.left = engine.startsWith("Replicated") ? TABLE_ENGINE.REPLICATED_COLLAPSING_MERGE_TREE
+                    : TABLE_ENGINE.COLLAPSING_MERGE_TREE;
+            String arguments = engine.substring(engine.indexOf('(') + 1, engine.indexOf(')'));
+            result.right = arguments.substring(arguments.lastIndexOf(',') + 1).replace("`", "").trim();
+        } else if (engine.startsWith(TABLE_ENGINE.REPLICATED_MERGE_TREE.engine)) {
+            result.left = TABLE_ENGINE.REPLICATED_MERGE_TREE;
         } else if (engine.contains(TABLE_ENGINE.MERGE_TREE.engine)) {
             result.left = TABLE_ENGINE.MERGE_TREE;
         } else {

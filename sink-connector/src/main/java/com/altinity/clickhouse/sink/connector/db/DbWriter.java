@@ -140,7 +140,7 @@ public class DbWriter extends BaseDbWriter {
             if (columns.length == 2) {
                 replacingMergeTreeDeleteColumn = columns[1].trim();
             }
-        } else if (engine == DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE) {
+        } else if (engine != null && engine.isCollapsing()) {
             signColumn = arguments;
         }
     }
@@ -176,14 +176,17 @@ public class DbWriter extends BaseDbWriter {
     }
 
     public boolean wasTableMetaDataRetrieved() {
-        boolean result = true;
-
-        if(this.engine == null || this.columnNameToDataTypeMap == null || this.columnNameToDataTypeMap.isEmpty()) {
-            result = false;
+        if (engine == null || columnNameToDataTypeMap == null || columnNameToDataTypeMap.isEmpty()) {
+            return false;
         }
-
-        return result;
+        if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED.toString())
+                && !engine.isReplicated()) {
+            throw new IllegalStateException("Expected a replicated engine for " + database + "." + tableName
+                    + ", found " + engine.getEngine() + ". Migrate the table before resuming replication.");
+        }
+        return true;
     }
+
     public Map<String, String> getColumnNameToDataTypeMap() {
         return this.columnNameToDataTypeMap;
     }

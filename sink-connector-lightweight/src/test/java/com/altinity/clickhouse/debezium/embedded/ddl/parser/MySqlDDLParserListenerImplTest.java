@@ -26,9 +26,22 @@ public class MySqlDDLParserListenerImplTest {
     private static MySQLDDLParserService mySQLDDLParserService;
     @BeforeAll
     static public void init() {
-        mySQLDDLParserService = new MySQLDDLParserService(new ClickHouseSinkConnectorConfig(new HashMap<>()),
+        mySQLDDLParserService = new MySQLDDLParserService(new ClickHouseSinkConnectorConfig(Map.of("auto.create.tables.replicated", "false")),
                 "employees");
     }
+    @Test
+    void createsReplicatedTablesByDefaultWithAndWithoutKeys() {
+        var service = new MySQLDDLParserService(new ClickHouseSinkConnectorConfig(Map.of()), "sales");
+        StringBuffer keyed = new StringBuffer();
+        service.parseSql("CREATE TABLE orders(id INT PRIMARY KEY, opened TIME)", "orders", keyed);
+        Assert.assertTrue(keyed.toString(), keyed.toString().contains("ReplicatedReplacingMergeTree("));
+        Assert.assertTrue(keyed.toString().contains("opened Nullable(Time)"));
+        StringBuffer keyless = new StringBuffer();
+        service.parseSql("CREATE TABLE logs(message TEXT)", "logs", keyless);
+        Assert.assertTrue(keyless.toString(), keyless.toString().contains("ReplicatedMergeTree("));
+        Assert.assertFalse(keyless.toString().contains("_version"));
+    }
+
     @Test
     void keepsTimePrecisionAndNullability() {
         StringBuffer query = new StringBuffer();
@@ -215,6 +228,7 @@ public class MySqlDDLParserListenerImplTest {
                 ") ENGINE=InnoDB DEFAULT CHARSET=latin1;";
         StringBuffer clickHouseQuery = new StringBuffer();
         HashMap<String, String> props = new HashMap<>();
+        props.put("auto.create.tables.replicated", "false");
         props.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_DATETIME_TIMEZONE.toString(), "UTC");
 
         MySQLDDLParserService mySQLDDLParserService1 = new MySQLDDLParserService(new ClickHouseSinkConnectorConfig(props), "datatypes");
@@ -236,6 +250,7 @@ public class MySqlDDLParserListenerImplTest {
                 ") ENGINE=InnoDB DEFAULT CHARSET=latin1;";
         StringBuffer clickHouseQuery = new StringBuffer();
         HashMap<String, String> props = new HashMap<>();
+        props.put("auto.create.tables.replicated", "false");
         props.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_DATETIME_TIMEZONE.toString(), "UTC");
 
         MySQLDDLParserService mySQLDDLParserService1 = new MySQLDDLParserService(new ClickHouseSinkConnectorConfig(props), "datatypes");
