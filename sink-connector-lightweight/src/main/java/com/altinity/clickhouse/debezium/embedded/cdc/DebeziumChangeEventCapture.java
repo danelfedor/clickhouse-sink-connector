@@ -27,6 +27,7 @@ import lombok.Getter;
 import lombok.Setter;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -68,7 +69,6 @@ public class DebeziumChangeEventCapture {
     @Getter
     @Setter
     private String lastIgnoredDDL;
-    private List<ClickHouseStruct> currentBatch = new ArrayList<>();
     public DebeziumChangeEventCapture() {
         singleThreadDebeziumEventExecutor = Executors.newFixedThreadPool(1);
         this.debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
@@ -126,7 +126,7 @@ public class DebeziumChangeEventCapture {
                                     log.error("Error stating connector: Cause" + throwable.getCause().getLocalizedMessage());
 
                                 log.error("Retrying - try number:" + numRetries);
-                                if (numRetries++ <= MAX_RETRIES) {
+                                if (!singleThreadDebeziumEventExecutor.isShutdown() && numRetries++ < MAX_RETRIES) {
                                     try {
                                         Thread.sleep(SLEEP_TIME);
                                     } catch (InterruptedException e) {
@@ -134,7 +134,9 @@ public class DebeziumChangeEventCapture {
                                         throw new RuntimeException(e);
                                     }
                                     try {
-                                        setupDebeziumEventCapture(props, debeziumRecordParserService, config);
+                                        if (!singleThreadDebeziumEventExecutor.isShutdown()) {
+                                            setupDebeziumEventCapture(props, debeziumRecordParserService, config);
+                                        }
                                     } catch (IOException | ClassNotFoundException e) {
                                         log.error("Error setting up debezium event capture", e);
                                         throw new RuntimeException(e);
@@ -236,44 +238,30 @@ public class DebeziumChangeEventCapture {
     }
 
     public void stop() throws IOException {
-
-
+        // The engine occupies the executor until close() signals the polling loop to exit.
+        singleThreadDebeziumEventExecutor.shutdown();
         try {
-            if (this.executor != null) {
-                this.executor.shutdown();
-                this.executor.awaitTermination(60, TimeUnit.SECONDS);
+            if (engine != null) {
+                engine.close();
             }
-        } catch(Exception e) {
-            log.error("Error stopping executor", e);
-        }
-
-        try {
-            if (this.singleThreadDebeziumEventExecutor != null) {
-                this.singleThreadDebeziumEventExecutor.shutdown();
-                this.singleThreadDebeziumEventExecutor.awaitTermination(60, TimeUnit.SECONDS);
+        } finally {
+            if (executor != null) {
+                executor.shutdown();
             }
-        } catch (Exception e) {
-            log.error("Error stopping debezium event executor", e);
-        }
-
-        try {
-            if (this.engine != null) {
-                this.engine.close();
+            try {
+                if (!singleThreadDebeziumEventExecutor.awaitTermination(60, TimeUnit.SECONDS)) {
+                    log.warn("Timed out waiting for the Debezium engine to stop");
+                }
+                if (executor != null && !executor.awaitTermination(60, TimeUnit.SECONDS)) {
+                    log.warn("Timed out waiting for the ClickHouse writer to stop");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while stopping the connector", interrupted);
+            } finally {
+                Metrics.stop();
             }
-        } catch(Exception e) {
-            log.error("Error stopping debezium engine", e);
         }
-
-
-//        try {
-//            if (this.conn != null) {
-//                this.conn.close();
-//            }
-//        } catch(Exception e) {
-//            log.error("Error closing clickhouse connection", e);
-//        }
-
-        Metrics.stop();
     }
 
     DBCredentials parseDBConfiguration(ClickHouseSinkConnectorConfig config) {
@@ -299,7 +287,8 @@ public class DebeziumChangeEventCapture {
                                      ClickHouseSinkConnectorConfig config,
                                      DebeziumEngine.RecordCommitter<ChangeEvent<SourceRecord, SourceRecord>>
                                              recordCommitter, ChangeEvent<SourceRecord, SourceRecord> cdcRecord,
-                                     boolean lastRecordInBatch) {
+                                     boolean lastRecordInBatch) throws InterruptedException {
+        boolean synchronous = config.getBoolean(ClickHouseSinkConnectorConfigVariables.SINGLE_THREADED.toString());
         String databaseName = getDatabaseName(sr);
 
         StringBuffer clickHouseQuery = new StringBuffer();
@@ -326,17 +315,24 @@ public class DebeziumChangeEventCapture {
         while(true) {
             try {
                 executeDDL(clickHouseQuery.toString(), writer);
-                DebeziumOffsetManagement.acknowledgeRecords(recordCommitter,
-                        cdcRecord, lastRecordInBatch);
+                if (!synchronous) {
+                    DebeziumOffsetManagement.acknowledgeRecords(recordCommitter, cdcRecord, lastRecordInBatch);
+                }
                 break;
             } catch (Exception e) {
                 log.error("Error executing DDL", e);
                 if(!retryDDLProperty) {
+                    if (synchronous) {
+                        throw new ConnectException("ClickHouse DDL failed for " + databaseName, e);
+                    }
                     break;
                 }
                 try {
                     Thread.sleep(SLEEP_TIME);
                 } catch (InterruptedException ex) {
+                    if (synchronous) {
+                        throw ex;
+                    }
                     log.error("Error sleeping", ex);
                     Thread.currentThread().interrupt();
                 }
@@ -418,22 +414,6 @@ public class DebeziumChangeEventCapture {
         Metrics.updateDdlMetrics(DDL, currentTime, elapsedTime, ddlProcessingResult);
     }
 
-    /**
-     * Function to add records in current batch to queue
-     * as received from Debezium
-     *
-     * @param config
-     */
-
-    private void appendToRecords(ClickHouseSinkConnectorConfig config) {
-        // add records in current batch to queue
-        if (!currentBatch.isEmpty()) {
-            addVersion(currentBatch);
-            appendToRecords(currentBatch, config);
-            currentBatch = new ArrayList<>();
-        }
-    }
-
     private void removeEmpty_structs(List<ChangeEvent<SourceRecord, SourceRecord>> list_,List<ChangeEvent<SourceRecord, SourceRecord>> parsed_list) {
         for (ChangeEvent<SourceRecord, SourceRecord> event : list_) {
             SourceRecord sr = event.value();
@@ -450,11 +430,15 @@ public class DebeziumChangeEventCapture {
      *
      * @param list_ List of ChangeEvent Record
      */
-    private void processChangeRecord(Properties props, List<ChangeEvent<SourceRecord, SourceRecord>> list_,
+    @VisibleForTesting
+    void processChangeRecord(Properties props, List<ChangeEvent<SourceRecord, SourceRecord>> list_,
                                           DebeziumRecordParserService debeziumRecordParserService,
                                           ClickHouseSinkConnectorConfig config,
                                           DebeziumEngine.RecordCommitter<ChangeEvent<SourceRecord, SourceRecord>>
-                                                  recordCommitter) {
+                                                  recordCommitter) throws InterruptedException {
+        boolean synchronous = config.getBoolean(ClickHouseSinkConnectorConfigVariables.SINGLE_THREADED.toString());
+        // A retry must never reuse records or a committer from a previous engine invocation.
+        List<ClickHouseStruct> currentBatch = new ArrayList<>();
         List<ChangeEvent<SourceRecord, SourceRecord>> parsed_list = new ArrayList<>();
         removeEmpty_structs(list_, parsed_list);
         for(int i = 0; i < parsed_list.size(); i++) {
@@ -477,10 +461,11 @@ public class DebeziumChangeEventCapture {
 
                     if (ddl != null && !ddl.isEmpty()) {
                         log.info("***** DDL received, Flush all existing records.");
-                        appendToRecords(config);
+                        appendToRecords(currentBatch, config);
+                        currentBatch = new ArrayList<>();
                         int count = 0;
                         // wait queue empty to ensure execute order
-                        while (!this.records.isEmpty()) {
+                        while (!synchronous && !this.records.isEmpty()) {
                             Thread.sleep(1000);
                             count++;
                             log.debug("Wait Queue empty to execute ddl, sleep time {}", count);
@@ -489,30 +474,45 @@ public class DebeziumChangeEventCapture {
                     }
                 } else {
                     ClickHouseStruct chStruct = debeziumRecordParserService.parse(event, recordCommitter, lastRecordInBatch);
-                    try {
-                        if (chStruct != null) {
+                    if (synchronous && chStruct == null && struct.schema().field("op") != null) {
+                        throw new ConnectException("Could not parse CDC event for topic " + sr.topic());
+                    }
+                    if (chStruct != null) {
+                        currentBatch.add(chStruct);
+                        try {
                             ReplicationStatusSingleton.getInstance().setReplicationLag(chStruct.getReplicationLag());
                             ReplicationStatusSingleton.getInstance().setLastRecordTimestamp(chStruct.getTs_ms());
                             ReplicationStatusSingleton.getInstance().setBinLogFile(chStruct.getFile());
                             ReplicationStatusSingleton.getInstance().setBinLogPosition(String.valueOf(chStruct.getPos()));
                             ReplicationStatusSingleton.getInstance().setGtid(String.valueOf(chStruct.getGtid()));
-
-                            currentBatch.add(chStruct);
+                        } catch (Exception e) {
+                            log.error("Error retrieving status metrics: Exception {}", e.toString());
                         }
-                    } catch (Exception e) {
-                        log.error("Error retrieving status metrics: Exception {}", e.toString());
                     }
                 }
 
             } catch (InterruptedException e) { // Compliant; the interrupted state is restored
+                if (synchronous) {
+                    throw e;
+                }
                 log.warn("Thread Interrupted!", e);
                 /* Clean up whatever needs to be handled before interrupting  */
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
+                if (synchronous) {
+                    throw new ConnectException("Failed to process Debezium event for " + event.value().topic(), e);
+                }
                 log.error("Exception processing record", e);
             }
         }
-        appendToRecords(config);
+        appendToRecords(currentBatch, config);
+        if (synchronous && !list_.isEmpty()) {
+            // Preserve source order even if the writes were grouped by table or split by DDL.
+            for (ChangeEvent<SourceRecord, SourceRecord> event : list_) {
+                recordCommitter.markProcessed(event);
+            }
+            recordCommitter.markBatchFinished();
+        }
     }
 
     @VisibleForTesting
@@ -605,8 +605,11 @@ public class DebeziumChangeEventCapture {
         }
     }
 
-    private void appendToRecords(List<ClickHouseStruct> convertedRecords, ClickHouseSinkConnectorConfig config) {
-
+    private void appendToRecords(List<ClickHouseStruct> convertedRecords, ClickHouseSinkConnectorConfig config) throws InterruptedException {
+        if (convertedRecords.isEmpty()) {
+            return;
+        }
+        addVersion(convertedRecords);
         // If config is set to single threaded.
         if(config.getBoolean(ClickHouseSinkConnectorConfigVariables.SINGLE_THREADED.toString())) {
             singleThreadedWriter.persistRecords(convertedRecords);

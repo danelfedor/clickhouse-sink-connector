@@ -1,35 +1,19 @@
 package com.altinity.clickhouse.sink.connector.db;
 
-
-import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
-import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
-import org.junit.Assert;
 import org.junit.jupiter.api.Test;
 
-import java.sql.Connection;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Properties;
 
-public class BaseDbWriterTest {
-    @Test
-    public void testSplitJdbcProperties() {
-        String jdbcProperties = "max_buffer_size=1000000,socket_timeout=10000";
-        Map props = new HashMap<>();
-        props.put(ClickHouseSinkConnectorConfigVariables.JDBC_PARAMETERS.toString(), jdbcProperties);
-        ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(props);
+import static org.junit.jupiter.api.Assertions.*;
 
-        Connection conn = BaseDbWriter.createConnection(
-                "localhost", BaseDbWriter.DATABASE_CLIENT_NAME,"default", "",BaseDbWriter.SYSTEM_DB, config);
-        Properties properties = new BaseDbWriter(
-                "localhost",
-                8123,
-                "default",
-                "default",
-                "",
-                config, conn
-        ).splitJdbcProperties(jdbcProperties);
-        Assert.assertEquals(properties.getProperty("max_buffer_size"), "1000000");
-        Assert.assertEquals(properties.getProperty("socket_timeout"), "10000");
+class BaseDbWriterTest {
+    @Test
+    void testSplitJdbcProperties() {
+        Properties properties = BaseDbWriter.splitJdbcProperties("max_buffer_size=1000000,socket_timeout=10000, value=a=b,empty=");
+        assertEquals("1000000", properties.getProperty("max_buffer_size"));
+        assertEquals("10000", properties.getProperty("socket_timeout"));
+        assertEquals("a=b", properties.getProperty("value"));
+        assertEquals("", properties.getProperty("empty"));
+        assertThrows(IllegalArgumentException.class, () -> BaseDbWriter.splitJdbcProperties("invalid"));
     }
 }

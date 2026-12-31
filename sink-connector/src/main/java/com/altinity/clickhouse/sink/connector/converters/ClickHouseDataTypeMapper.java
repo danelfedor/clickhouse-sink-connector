@@ -63,10 +63,10 @@ public class ClickHouseDataTypeMapper {
         dataTypesMap.put(new MutablePair<>(Schema.INT32_SCHEMA.type(), Date.SCHEMA_NAME), ClickHouseDataType.Date32);
 
         // TIME
-        dataTypesMap.put(new MutablePair<>(Schema.INT32_SCHEMA.type(), Time.SCHEMA_NAME), ClickHouseDataType.String);
+        dataTypesMap.put(new MutablePair<>(Schema.INT32_SCHEMA.type(), Time.SCHEMA_NAME), ClickHouseDataType.Time);
 
-        // debezium.time.MicroTime -> String (Time does not exist in CH)
-        dataTypesMap.put(new MutablePair(Schema.INT64_SCHEMA.type(), MicroTime.SCHEMA_NAME), ClickHouseDataType.String);
+        // Preserve full precision if source DDL is unavailable.
+        dataTypesMap.put(new MutablePair(Schema.INT64_SCHEMA.type(), MicroTime.SCHEMA_NAME), ClickHouseDataType.Time64);
 
         // Timestamp -> DateTime
         dataTypesMap.put(new MutablePair(Schema.INT64_SCHEMA.type(), Timestamp.SCHEMA_NAME), ClickHouseDataType.DateTime64);
@@ -185,7 +185,7 @@ public class ClickHouseDataTypeMapper {
             } else if (schemaName != null && schemaName.equalsIgnoreCase(Timestamp.SCHEMA_NAME)) {
                 ps.setTimestamp(index, (java.sql.Timestamp) value);
             } else if (schemaName != null && schemaName.equalsIgnoreCase(Time.SCHEMA_NAME)) {
-                ps.setString(index, DebeziumConverter.TimeConverter.convert(value));
+                ps.setString(index, DebeziumConverter.TimeConverter.convert(value, clickHouseDataType));
             } else {
                 ps.setInt(index, (Integer) value);
             }
@@ -217,7 +217,7 @@ public class ClickHouseDataTypeMapper {
                     ps.setString(index, DebeziumConverter.TimestampConverter.convert(value, clickHouseDataType, serverTimeZone));
                 }
             } else if (isFieldTime) {
-                ps.setString(index, DebeziumConverter.MicroTimeConverter.convert(value));
+                ps.setString(index, DebeziumConverter.MicroTimeConverter.convert(value, clickHouseDataType));
             }
             // Convert this to string.
             // ps.setString(index, String.valueOf(value));

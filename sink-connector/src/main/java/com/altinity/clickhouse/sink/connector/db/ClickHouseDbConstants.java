@@ -1,6 +1,20 @@
 package com.altinity.clickhouse.sink.connector.db;
 
+import java.util.Set;
+
 public class ClickHouseDbConstants {
+
+    public static String availableColumnName(String name, Set<String> sourceColumns) {
+        while (sourceColumns.contains(name)) {
+            name = "__" + name;
+        }
+        return name;
+    }
+
+    // A constant sorting key on ReplacingMergeTree would merge every row into one.
+    public static String keylessEngine(boolean replicated) {
+        return replicated ? " Engine=ReplicatedMergeTree(" + CLUSTER_STR + ")" : " Engine=MergeTree";
+    }
 
     public static final String ALTER_TABLE = "ALTER TABLE";
     public static final String ALTER_TABLE_ADD_COLUMN = "add column";
@@ -28,7 +42,7 @@ public class ClickHouseDbConstants {
 
     public static final String ORDER_BY_TUPLE = "ORDER BY tuple()";
 
-    public static final String OFFSET_TABLE_CREATE_SQL = "CREATE TABLE topic_offset_metadata(`_topic` String, `_partition` UInt64,`_offset` SimpleAggregateFunction(max, UInt64))ENGINE = AggregatingMergeTree ORDER BY (_topic, _partition)";
+    public static final String OFFSET_TABLE_CREATE_SQL = "CREATE TABLE IF NOT EXISTS %s (`_topic` String, `_partition` UInt64,`_offset` SimpleAggregateFunction(max, UInt64))ENGINE = AggregatingMergeTree ORDER BY (_topic, _partition)";
 
     public static final String CHECK_DB_EXISTS_SQL = "SELECT name from system.databases where name='%s'";
 

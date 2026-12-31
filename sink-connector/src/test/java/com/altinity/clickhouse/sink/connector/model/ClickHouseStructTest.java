@@ -15,6 +15,23 @@ public class ClickHouseStructTest {
     ClickHouseStruct st;
 
     @Test
+    public void readsThreadAndReplicationMetadataFromSource() {
+        Struct source = new Struct(SchemaBuilder.struct().field("thread", Schema.INT32_SCHEMA)
+                .field("gtid", Schema.STRING_SCHEMA).field("db", Schema.STRING_SCHEMA).build())
+                .put("thread", 42).put("gtid", "uuid:123").put("db", "sales");
+        ClickHouseStruct record = new ClickHouseStruct(1, "topic", null, 0, 123L, null, null,
+                Map.of("source", source), ClickHouseConverter.CDC_OPERATION.CREATE);
+        Assert.assertEquals(42, record.getThread());
+        Assert.assertEquals(123, record.getGtid());
+        Assert.assertEquals("sales", record.getDatabase());
+        source.put("gtid", "uuid:bad");
+        record = new ClickHouseStruct(1, "topic", null, 0, 123L, null, null,
+                Map.of("source", source), ClickHouseConverter.CDC_OPERATION.CREATE);
+        Assert.assertEquals(-1, record.getGtid());
+        Assert.assertEquals("sales", record.getDatabase());
+    }
+
+    @Test
     public void testGtid() {
 
         Map<String, Object> metaData = new HashMap<String, Object>();

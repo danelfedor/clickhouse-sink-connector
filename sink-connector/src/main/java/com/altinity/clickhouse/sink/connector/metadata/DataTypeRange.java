@@ -4,8 +4,6 @@ import com.clickhouse.data.format.BinaryStreamUtils;
 
 import java.time.*;
 
-import static java.time.Instant.from;
-import static java.time.Instant.ofEpochMilli;
 
 public class DataTypeRange
 {
@@ -22,11 +20,8 @@ public class DataTypeRange
     public static final long DATETIME64_MIN = LocalDateTime.of(LocalDate.of(1, 1, 1), LocalTime.MIN).toEpochSecond(ZoneOffset.UTC);
 
     // DateTime
-    public static final Instant CLICKHOUSE_MIN_SUPPORTED_DATETIME64 = from(ofEpochMilli
-            (DATETIME64_MIN * 1000).atZone(ZoneId.of("UTC"))).plusNanos(DATETIME64_MIN * 1000 % 1_000);
-    public static final Instant CLICKHOUSE_MAX_SUPPORTED_DATETIME64 = from(ofEpochMilli
-            (DATETIME64_MAX * 1000).atZone(ZoneId.of("UTC")).withHour(23).withMinute(59).withSecond(59).withNano(000000));
-
+    public static final Instant CLICKHOUSE_MIN_SUPPORTED_DATETIME64 = Instant.ofEpochSecond(DATETIME64_MIN);
+    public static final Instant CLICKHOUSE_MAX_SUPPORTED_DATETIME64 = Instant.ofEpochSecond(DATETIME64_MAX, 999_999_999);
 
     // DateTime and DateTime32
     public static final long DATETIME32_MIN = 0L;

@@ -39,7 +39,7 @@ public class DbKafkaOffsetWriterTest {
 
         String dbHostName = clickHouseContainer.getHost();
         Integer port = clickHouseContainer.getFirstMappedPort();
-        String database = "system";
+        String database = "default";
         String userName = clickHouseContainer.getUsername();
         String password = clickHouseContainer.getPassword();
         String tableName = "employees";
@@ -66,6 +66,10 @@ public class DbKafkaOffsetWriterTest {
         dbKafkaOffsetWriter.insertTopicOffsetMetadata(result);
         Map<TopicPartition, Long> offsetsMap = dbKafkaOffsetWriter.getStoredOffsets();
 
-        Assert.assertTrue(offsetsMap.isEmpty() == false);
+        Assert.assertTrue(resultStatus);
+        Assert.assertFalse(result.isEmpty());
+        Assert.assertEquals(result, offsetsMap);
+        dbKafkaOffsetWriter.insertTopicOffsetMetadata(Map.of(new TopicPartition("topic_1", 2), 1L));
+        Assert.assertEquals(result, dbKafkaOffsetWriter.getStoredOffsets());
     }
 }

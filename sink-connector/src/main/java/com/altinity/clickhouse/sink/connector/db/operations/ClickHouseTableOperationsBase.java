@@ -56,7 +56,9 @@ public class ClickHouseTableOperationsBase {
             // Input:
             ClickHouseDataType dataType = mapper.getClickHouseDataType(type, schemaName);
             if(dataType != null) {
-                if(dataType == ClickHouseDataType.Decimal) {
+                if (dataType == ClickHouseDataType.Time64) {
+                    columnToDataTypesMap.put(colName, "Time64(6)");
+                } else if(dataType == ClickHouseDataType.Decimal) {
                     //Get Scale, precision from parameters.
 
                     Map<String, String> params = f.schema().parameters();

@@ -11,7 +11,6 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 import static com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants.*;
 
@@ -54,31 +53,28 @@ public class ClickHouseAutoCreateTable extends ClickHouseTableOperationsBase{
         if (tableName.contains(".")) {
             tableName = tableName.split("\\.")[1];
         }
+        if (fields == null || fields.length == 0) {
+            throw new IllegalArgumentException("Cannot create an empty table " + tableName);
+        }
         createTableSyntax.append(CREATE_TABLE).append(" ").append(databaseName).append(".").append("`").append(tableName).append("`");
         createTableSyntax.append("(");
         for(Field f: fields) {
             String colName = f.name();
             String dataType = columnToDataTypesMap.get(colName);
-            boolean isNull = false;
-            if(f.schema().isOptional() == true) {
-                isNull = true;
+            if (dataType == null) {
+                throw new IllegalArgumentException("Missing ClickHouse type for column " + colName);
             }
-            createTableSyntax.append("`").append(colName).append("`").append(" ").append(dataType);
-
-            // Ignore setting NULL OR not NULL for JSON and Array
-            if(dataType != null &&
-                    (dataType.equalsIgnoreCase(ClickHouseDataType.JSON.name()) ||
-                            dataType.contains(ClickHouseDataType.Array.name()))) {
-                // ignore adding nulls;
-            } else {
-                if (isNull) {
-                    // nullable列用Nullable(T)包裹, 不使用NULL修饰符(部分ClickHouse解析器不支持)
-                    createTableSyntax.append(" ").append("Nullable(").append(dataType).append(")");
-                }
-                // 非nullable列不输出修饰符(ClickHouse列默认NOT NULL)
+            if (f.schema().isOptional() && !dataType.equalsIgnoreCase(ClickHouseDataType.JSON.name())
+                    && !dataType.contains(ClickHouseDataType.Array.name()) && !dataType.startsWith("Nullable(")) {
+                dataType = "Nullable(" + dataType + ")";
             }
-            createTableSyntax.append(",");
+            createTableSyntax.append("`").append(colName).append("` ").append(dataType).append(",");
+        }
 
+        if (primaryKey == null || primaryKey.isEmpty() || !isPrimaryKeyColumnPresent(primaryKey, columnToDataTypesMap)) {
+            createTableSyntax.setLength(createTableSyntax.length() - 1);
+            return createTableSyntax.append(")").append(keylessEngine(useReplicatedReplacingMergeTree))
+                    .append(" ").append(ORDER_BY_TUPLE).append(STORAGE_POLICY).toString();
         }
 
         String isDeletedColumn = IS_DELETED_COLUMN;
@@ -87,44 +83,37 @@ public class ClickHouseAutoCreateTable extends ClickHouseTableOperationsBase{
             isDeletedColumn = rmtDeleteColumn;
         }
 
+        isDeletedColumn = availableColumnName(isDeletedColumn, columnToDataTypesMap.keySet());
+        String versionColumn = availableColumnName(VERSION_COLUMN, columnToDataTypesMap.keySet());
+
         if(isNewReplacingMergeTreeEngine == true) {
-            createTableSyntax.append("`").append(VERSION_COLUMN).append("` ").append(VERSION_COLUMN_DATA_TYPE).append(",");
+            createTableSyntax.append("`").append(versionColumn).append("` ").append(VERSION_COLUMN_DATA_TYPE).append(",");
             createTableSyntax.append("`").append(isDeletedColumn).append("` ").append(IS_DELETED_COLUMN_DATA_TYPE);
         } else {
             // Append sign and version columns
             createTableSyntax.append("`").append(SIGN_COLUMN).append("` ").append(SIGN_COLUMN_DATA_TYPE).append(",");
-            createTableSyntax.append("`").append(VERSION_COLUMN).append("` ").append(VERSION_COLUMN_DATA_TYPE);
+            createTableSyntax.append("`").append(versionColumn).append("` ").append(VERSION_COLUMN_DATA_TYPE);
         }
         createTableSyntax.append(")");
         createTableSyntax.append(" ");
 
         if(isNewReplacingMergeTreeEngine == true ){
             if(useReplicatedReplacingMergeTree == true) {
-                createTableSyntax.append(String.format("Engine=ReplicatedReplacingMergeTree(%s, %s, %s)", CLUSTER_STR, VERSION_COLUMN, isDeletedColumn));
+                createTableSyntax.append(String.format("Engine=ReplicatedReplacingMergeTree(%s, %s, %s)", CLUSTER_STR, versionColumn, isDeletedColumn));
             } else
-                createTableSyntax.append(" Engine=ReplacingMergeTree(").append(VERSION_COLUMN).append(",").append(isDeletedColumn).append(")");
+                createTableSyntax.append("Engine=ReplacingMergeTree(").append(versionColumn).append(",").append(isDeletedColumn).append(")");
         } else {
             if(useReplicatedReplacingMergeTree == true) {
-                createTableSyntax.append(String.format("Engine=ReplicatedReplacingMergeTree(%s, %s)", CLUSTER_STR, VERSION_COLUMN));
+                createTableSyntax.append(String.format("Engine=ReplicatedReplacingMergeTree(%s, %s)", CLUSTER_STR, versionColumn));
             } else
-                createTableSyntax.append("ENGINE = ReplacingMergeTree(").append(VERSION_COLUMN).append(")");
+                createTableSyntax.append("ENGINE = ReplacingMergeTree(").append(versionColumn).append(")");
         }
         createTableSyntax.append(" ");
 
-        if(primaryKey != null && isPrimaryKeyColumnPresent(primaryKey, columnToDataTypesMap)) {
-            createTableSyntax.append(PRIMARY_KEY).append("(");
-            createTableSyntax.append(primaryKey.stream().map(Object::toString).collect(Collectors.joining(",")));
-            createTableSyntax.append(") ");
-
-            createTableSyntax.append(ORDER_BY).append("(");
-            createTableSyntax.append(primaryKey.stream().map(Object::toString).collect(Collectors.joining(",")));
-            createTableSyntax.append(") ");
-        } else {
-            // ToDO:
-            createTableSyntax.append(ORDER_BY_TUPLE);
-        }
-        createTableSyntax.append(STORAGE_POLICY);
-       return createTableSyntax.toString();
+        String keys = String.join(",", primaryKey);
+        createTableSyntax.append(PRIMARY_KEY).append("(").append(keys).append(") ")
+                .append(ORDER_BY).append("(").append(keys).append(")").append(STORAGE_POLICY);
+        return createTableSyntax.toString();
     }
 
     @VisibleForTesting

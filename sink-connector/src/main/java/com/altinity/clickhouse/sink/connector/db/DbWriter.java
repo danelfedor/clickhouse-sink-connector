@@ -117,25 +117,31 @@ public class DbWriter extends BaseDbWriter {
                 this.engine = response.getLeft();
             }
 
-            if (this.engine != null &&
-                    (this.engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE.getEngine()) ||
-                            this.engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine()))) {
-                String rmtColumns = response.getRight();
-                if(rmtColumns != null && rmtColumns.contains(",")) {
-                    // New RMT, with version and deleted column.
-                    String[] rmtColumnArray = rmtColumns.split(",");
-                    this.versionColumn = rmtColumnArray[0].trim();
-                    this.replacingMergeTreeDeleteColumn = rmtColumnArray[1].trim();
-                } else {
-                    this.versionColumn = response.getRight();
-                    this.replacingMergeTreeDeleteColumn = IS_DELETED_COLUMN;
-                }
-
-            } else if (this.engine != null && this.engine.getEngine().equalsIgnoreCase(com.altinity.clickhouse.sink.connector.db.DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE.getEngine())) {
-                this.signColumn = response.getRight();
-            }
+            applyEngineMetadata(response);
         } catch(Exception e) {
             log.error("***** DBWriter error initializing ****", e);
+        }
+    }
+
+    private void applyEngineMetadata(MutablePair<DBMetadata.TABLE_ENGINE, String> response) {
+        engine = response.getLeft();
+        versionColumn = null;
+        replacingMergeTreeDeleteColumn = null;
+        signColumn = null;
+        String arguments = response.getRight();
+        if (arguments == null) {
+            return;
+        }
+        if (engine == DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE ||
+                engine == DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE) {
+            String[] columns = arguments.split(",", 2);
+            versionColumn = columns[0].trim();
+            // A one-argument engine can have an ordinary source column named is_deleted.
+            if (columns.length == 2) {
+                replacingMergeTreeDeleteColumn = columns[1].trim();
+            }
+        } else if (engine == DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE) {
+            signColumn = arguments;
         }
     }
 
@@ -152,7 +158,7 @@ public class DbWriter extends BaseDbWriter {
             return null;
         }
         String offsetStorageDatabaseNameArray[] = offsetSchemaHistoryTable.split("\\.");
-        if(offsetStorageDatabaseNameArray.length <= 2) {
+        if(offsetStorageDatabaseNameArray.length != 2) {
             log.warn("Skipping creating offset schema history table as the query was not provided in configuration");
             return null;
         }
@@ -166,7 +172,7 @@ public class DbWriter extends BaseDbWriter {
     public void updateColumnNameToDataTypeMap() throws SQLException {
         this.columnNameToDataTypeMap = new DBMetadata().getColumnsDataTypesForTable(tableName, this.conn, database, config);
         MutablePair<DBMetadata.TABLE_ENGINE, String> response = new DBMetadata().getTableEngineUsingSystemTables(this.conn, database, tableName);
-        this.engine = response.getLeft();
+        applyEngineMetadata(response);
     }
 
     public boolean wasTableMetaDataRetrieved() {

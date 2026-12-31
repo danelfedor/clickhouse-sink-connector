@@ -6,7 +6,7 @@ import com.altinity.clickhouse.sink.connector.db.batch.GroupInsertQueryWithBatch
 import com.altinity.clickhouse.sink.connector.db.batch.PreparedStatementExecutor;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.clickhouse.data.ClickHouseDataType;
-import com.clickhouse.jdbc.ClickHouseDataSource;
+import java.sql.DriverManager;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.data.Schema;
@@ -31,7 +31,6 @@ public class DbWriterTest {
 
     static DbWriter writer;
 
-    // will be started before and stopped after each test method
     @Container
     private static ClickHouseContainer clickHouseContainer = new ClickHouseContainer("clickhouse/clickhouse-server:24.8.8")
             .withInitScript("./init_clickhouse.sql");
@@ -43,9 +42,7 @@ public class DbWriterTest {
 
 
     @BeforeAll
-    public static void init() throws InterruptedException {
-
-        clickHouseContainer.start();
+    public static void init() {
         String hostName = clickHouseContainer.getHost();
         Integer port = clickHouseContainer.getFirstMappedPort();
         String database = "employees";
@@ -59,7 +56,7 @@ public class DbWriterTest {
                 BaseDbWriter.SYSTEM_DB, config);
         writer = new DbWriter(hostName, port, database, tableName, userName, password, config, null, conn);
 
-        Thread.sleep(10000);
+
 
     }
 
@@ -115,20 +112,12 @@ public class DbWriterTest {
         DBMetadata metadata = new DBMetadata();
         Map<String, String> columnDataTypesMap = metadata.getColumnsDataTypesForTable(conn, "employees", "employees");
 
-        Assert.assertTrue(columnDataTypesMap.isEmpty() == false);
-        Assert.assertTrue(columnDataTypesMap.size() == 44);
-
-        String database2 = "employees2";
-        String jdbcUrl2 = BaseDbWriter.getConnectionString(dbHostName, port, database2);
-        Connection conn2 = DbWriter.createConnection(jdbcUrl2, BaseDbWriter.DATABASE_CLIENT_NAME, userName, password,
-                BaseDbWriter.SYSTEM_DB, new ClickHouseSinkConnectorConfig(new HashMap<>()));
-        DbWriter writer2 = new DbWriter(dbHostName, port, database2, tableName, userName, password,
-                new ClickHouseSinkConnectorConfig(new HashMap<>()), null, conn2);
-        Map<String, String> columnDataTypesMap2 = metadata.getColumnsDataTypesForTable(conn, "employees", "employees");
-
-        Assert.assertTrue(columnDataTypesMap2.isEmpty() == false);
-        Assert.assertTrue(columnDataTypesMap2.size() ==44);
-
+        Assert.assertEquals(20, columnDataTypesMap.size());
+        Assert.assertTrue(columnDataTypesMap.containsKey("emp_no"));
+        Assert.assertFalse(columnDataTypesMap.containsKey("emp1"));
+        Map<String, String> second = metadata.getColumnsDataTypesForTable("employees", conn, "employees2",
+                new ClickHouseSinkConnectorConfig(new HashMap<>()));
+        Assert.assertEquals(Map.of("emp1", "Int32", "_version_employees", "UInt64"), second);
     }
 
     @Test
@@ -273,27 +262,12 @@ public class DbWriterTest {
 
     @Test
     public void testGetClickHouseDataType() {
-        String hostName = "remoteClickHouse";
-        Integer port = 8123;
         String database = "test";
-        String userName = "root";
-        String password = "root";
-        String tableName = "employees";
-
-        String connectionUrl = writer.getConnectionString(hostName, port, database);
-        Properties properties = new Properties();
-        properties.setProperty("client_name", "Test_1");
-
         HashMap<String, String> colNameToDataTypeMap = new HashMap<>();
         colNameToDataTypeMap.put("Min_Date", "Nullable(Date)");
         colNameToDataTypeMap.put("MinDateTime", "DateTime64(3, 'UTC')");
         colNameToDataTypeMap.put("MaxDateTime", "Nullable(DateTime64(3))");
 
-        ClickHouseSinkConnectorConfig config= new ClickHouseSinkConnectorConfig(new HashMap<>());
-        String jdbcUrl = BaseDbWriter.getConnectionString(hostName, port, database);
-        Connection conn = DbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, userName, password,
-                BaseDbWriter.SYSTEM_DB, config);
-        DbWriter dbWriter = new DbWriter(hostName, port, database, tableName, userName, password, config, null, conn);
         PreparedStatementExecutor preparedStatementExecutor = new PreparedStatementExecutor(null, null, null, database, ZoneId.of("UTC"));
 
         ClickHouseDataType dt1 = preparedStatementExecutor.getClickHouseDataType("Min_Date", colNameToDataTypeMap);
@@ -308,161 +282,58 @@ public class DbWriterTest {
     }
     @Test
     @Tag("IntegrationTest")
-    public void testBatchArrays() {
-        String hostName = "localhost";
-        Integer port = clickHouseContainer.getFirstMappedPort();
-
-        String database = "default";
-        String userName = "default";
-        String tableName = "employees";
-
-        Properties properties = new Properties();
-        properties.setProperty("client_name", "Test_1");
-        properties.setProperty("session_id", "123333");
-
-        ClickHouseSinkConnectorConfig config= new ClickHouseSinkConnectorConfig(new HashMap<>());
-        String jdbcUrl = BaseDbWriter.getConnectionString(hostName, port, database);
-        Connection conn2 = DbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, userName, "",
-                BaseDbWriter.SYSTEM_DB, config);
-        DbWriter dbWriter = new DbWriter(hostName, port, database, tableName, userName, "", config,
-                null, conn2);
-        String url = dbWriter.getConnectionString(hostName, port, database);
-
-        /**
-         * CREATE TABLE products(
-         *   `productCode` String,
-         *   `productName` String,
-         *   `productLine` String,
-         *   `productScale` String,
-         *   `productVendor` String,
-         *   `productDescription` String,
-         *   `quantityInStock` Int32,
-         *   `buyPrice` Decimal(10,2),
-         *   `MSRP` Decimal(10,2),
-         *   `raw_data` String,
-         *   `sign` Int8
-         * )
-         */
-        String insertQueryTemplate = "insert into products(productCode, productName, productLine, productScale, productVendor, productDescription, buyPrice, MSRP, raw_data, sign) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-        try {
-            ClickHouseDataSource dataSource = new ClickHouseDataSource(url, properties);
-
-            Connection conn = dataSource.getConnection(userName, "");
-
-            PreparedStatement ps = conn.prepareStatement(insertQueryTemplate);
-
-            int index = 1;
-            ps.setString(index++, "123333");
-            ps.setString(index++, "Great product");
-            ps.setString(index++, "Grocery");
-            ps.setString(index++, "11");
-            ps.setString(index++, "WM");
-            ps.setString(index++, "Product description");
-            ps.setFloat(index++, 0.02f);
-            ps.setFloat(index++, 11.30f);
-            ps.setString(index++, "raw data");
-            ps.setInt(index++, 1);
-
+    public void testBatchArrays() throws Exception {
+        String url = BaseDbWriter.getConnectionString(clickHouseContainer.getHost(),
+                clickHouseContainer.getMappedPort(8123), "default");
+        String sql = "INSERT INTO products(productCode, productName, productLine, productScale, productVendor, "
+                + "productDescription, buyPrice, MSRP, raw_data, sign) VALUES (?,?,?,?,?,?,?,?,?,?)";
+        try (Connection conn = DriverManager.getConnection(url, "default", "");
+                PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, "123333");
+            ps.setString(2, "Great product");
+            ps.setString(3, "Grocery");
+            ps.setString(4, "11");
+            ps.setString(5, "WM");
+            ps.setString(6, "Product description");
+            ps.setBigDecimal(7, new java.math.BigDecimal("0.02"));
+            ps.setBigDecimal(8, new java.math.BigDecimal("11.30"));
+            ps.setString(9, "raw data");
+            ps.setInt(10, 1);
             ps.addBatch();
-            ps.executeBatch();
-
-        } catch(Exception e) {
-            System.out.println("Error connecting" + e);
+            Assert.assertArrayEquals(new int[]{1}, ps.executeBatch());
+            try (var stmt = conn.createStatement();
+                    var rs = stmt.executeQuery("SELECT productName, buyPrice FROM products WHERE productCode='123333'")) {
+                Assert.assertTrue(rs.next());
+                Assert.assertEquals("Great product", rs.getString(1));
+                Assert.assertEquals(0, new java.math.BigDecimal("0.02").compareTo(rs.getBigDecimal(2)));
+            }
         }
-
     }
 
     @Test
     @Tag("IntegrationTest")
-    public void testBatchInsert() {
-        String hostName = "localhost";
-        Integer port = 8123;
-
-        String database = "test";
-        String userName = "root";
-        String password = "root";
-        String tableName = "employees";
-
-        Properties properties = new Properties();
-        properties.setProperty("client_name", "Test_1");
-
-        ClickHouseSinkConnectorConfig config= new ClickHouseSinkConnectorConfig(new HashMap<>());
-        String jdbcUrl = BaseDbWriter.getConnectionString(hostName, port, database);
-        Connection conn2 = DbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, userName, password,
-                BaseDbWriter.SYSTEM_DB, config);
-        DbWriter dbWriter = new DbWriter(hostName, port, database, tableName, userName, password, config,
-                null, conn2);
-        String url = dbWriter.getConnectionString(hostName, port, database);
-
-        String insertQueryTemplate = "insert into employees values(?,?,?,?,?,?)";
-        try {
-            ClickHouseDataSource dataSource = new ClickHouseDataSource(url, properties);
-            Connection conn = dataSource.getConnection(userName, password);
-
-            PreparedStatement ps = conn.prepareStatement(insertQueryTemplate);
-
-            ps.setInt(1, 1);
-            ps.setDate(2, new java.sql.Date(10000));
-            ps.setString(3, "John1");
-            ps.setString(4, "Doe1");
-            ps.setString(5, "M");
-            ps.setDate(6, new java.sql.Date(10000));
-            ps.addBatch();
-
-            ps.setInt(1, 2);
-            ps.setDate(2, new java.sql.Date(10000));
-            ps.setString(3, "John2");
-            ps.setString(4, "Doe2");
-            ps.setString(5, "M");
-            ps.setDate(6, new java.sql.Date(10000));
-            ps.addBatch();
-
-            ps.setInt(1, 3);
-            ps.setDate(2, new java.sql.Date(10000));
-            ps.setInt(3, 22);
-            ps.setString(4, "012-03-01 08:32:53,431 WARN [2-BAM::Default Agent::Agent:pool-8-thread-1] [JDBCExceptionReporter] SQL Error: 0, SQLState: 22001\n" +
-                    "2012-03-01 08:32:53,431 ERROR [2-BAM::Default Agent::Agent:pool-8-thread-1] [JDBCExceptionReporter] Batch entry 0 insert into TEST_CASE (TEST_CLASS_ID, TEST_CASE_NAME, SUCCESSFUL_RUNS, FAILED_RUNS, AVG_DURATION, FIRST_BUILD_NUM, LAST_BUILD_NUM, TEST_CASE_ID) values ('11993104', A_lot_of_data_goes_here_as_TEST_CASE_NAME, '0', '0', '0', '-1', '-1', '11960535') was aborted.  Call getNextException to see the cause.\n" +
-                    "2012-03-01 08:32:53,556 WARN [2-BAM::Default Agent::Agent:pool-8-thread-1] [JDBCExceptionReporter] SQL Error: 0, SQLState: 22001\n" +
-                    "2012-03-01 08:32:53,556 ERROR [2-BAM::Default Agent::Agent:pool-8-thread-1] [JDBCExceptionReporter] ERROR: value too long for type character varying(4000)\n" +
-                    "2012-03-01 08:32:53,556 ERROR [2-BAM::Default Agent::Agent:pool-8-thread-1] [SessionImpl] Could not synchronize database state with session\n" +
-                    "2012-03-01 08:32:53,556 INFO [2-BAM::Default Agent::Agent:pool-8-thread-1] [DefaultErrorHandler] Recording an error: Could not save the build results. Data could be in an inconsistent state. : TWTHREE-MAIN-JOB1 : Hibernate operation: Could not execute JDBC batch update; SQL []; Batch entry 0 insert into TEST_CASE (TEST_CLASS_ID, TEST_CASE_NAME, SUCCESSFUL_RUNS, FAILED_RUNS, AVG_DURATION, FIRST_BUILD_NUM, LAST_BUILD_NUM, TEST_CASE_ID) values ('11993104', A_lot_of_data_goes_here_as_TEST_CASE_NAME, '0', '0', '0', '-1', '-1', '11960535') was aborted.  Call getNextException to see the cause.; nested exception is java.sql.BatchUpdateException: Batch entry 0 insert into TEST_CASE (TEST_CLASS_ID, TEST_CASE_NAME, SUCCESSFUL_RUNS, FAILED_RUNS, AVG_DURATION, FIRST_BUILD_NUM, LAST_BUILD_NUM, TEST_CASE_ID) values ('11993104', A_lot_of_data_goes_here_as_TEST_CASE_NAME, '0', '0', '0', '-1', '-1', '11960535') was aborted.  Call getNextException to see the cause.\n" +
-                    "2012-03-01 08:32:53,666 FATAL [2-BAM::Default Agent::Agent:pool-8-thread-1] [PlanStatePersisterImpl] Could not save the build results BuildResults: TWTHREE-MAIN-JOB1-659. Data could be in an inconsistent state.\n" +
-                    "org.springframework.dao.DataIntegrityViolationException: Hibernate operation: Could not execute JDBC batch update; SQL []; Batch entry 0 insert into TEST_CASE (TEST_CLASS_ID, TEST_CASE_NAME, SUCCESSFUL_RUNS, FAILED_RUNS, AVG_DURATION, FIRST_BUILD_NUM, LAST_BUILD_NUM, TEST_CASE_ID) values ('11993104', A_lot_of_data_goes_here_as_TEST_CASE_NAME, '0', '0', '0', '-1', '-1', '11960535') was aborted.  Call getNextException to see the cause.\n" +
-                    "Caused by: java.sql.BatchUpdateException: Batch entry 0 insert into TEST_CASE (TEST_CLASS_ID, TEST_CASE_NAME, SUCCESSFUL_RUNS, FAILED_RUNS, AVG_DURATION, FIRST_BUILD_NUM, LAST_BUILD_NUM, TEST_CASE_ID) values ('11993104', A_lot_of_data_goes_here_as_TEST_CASE_NAME, '0', '0', '0', '-1', '-1', '11960535') was aborted.  Call getNextException to see the cause.\n" +
-                    "\tat org.postgresql.jdbc2.AbstractJdbc2Statement$BatchResultHandler.handleError(AbstractJdbc2Statement.java:2569)\n" +
-                    "\tat org.postgresql.core.v3.QueryExecutorImpl.processResults(QueryExecutorImpl.java:1796)\n" +
-                    "\tat org.postgresql.core.v3.QueryExecutorImpl.execute(QueryExecutorImpl.java:407)\n" +
-                    "\tat org.postgresql.jdbc2.AbstractJdbc2Statement.executeBatch(AbstractJdbc2Statement.java:2708)\n" +
-                    "\tat com.mchange.v2.c3p0.impl.NewProxyPreparedStatement.executeBatch(NewProxyPreparedStatement.java:1723)\n" +
-                    "\tat net.sf.hibernate.impl.BatchingBatcher.doExecuteBatch(BatchingBatcher.java:54)\n" +
-                    "\tat net.sf.hibernate.impl.BatcherImpl.executeBatch(BatcherImpl.java:128)\n" +
-                    "\tat net.sf.hibernate.impl.BatcherImpl.prepareStatement(BatcherImpl.java:61)\n" +
-                    "\tat net.sf.hibernate.impl.BatcherImpl.prepareStatement(BatcherImpl.java:58)\n" +
-                    "\tat net.sf.hibernate.impl.BatcherImpl.prepareBatchStatement(BatcherImpl.java:111)\n" +
-                    "\tat net.sf.hibernate.persister.EntityPersister.insert(EntityPersister.java:454)\n" +
-                    "\tat net.sf.hibernate.persister.EntityPersister.insert(EntityPersister.java:436)\n" +
-                    "\tat net.sf.hibernate.impl.ScheduledInsertion.execute(ScheduledInsertion.java:37)\n" +
-                    "\tat net.sf.hibernate.impl.SessionImpl.execute(SessionImpl.java:2447)\n" +
-                    "...");
-            ps.setString(5, "M");
-            ps.setDate(6, new java.sql.Date(10000));
-            ps.addBatch();
-
-            ps.setInt(1, 2);
-            ps.setDate(2, new java.sql.Date(10000));
-            ps.setString(3, "John4");
-            ps.setString(4, "Doe4");
-            ps.setString(5, "M");
-            ps.setDate(6, new java.sql.Date(10000));
-            ps.addBatch();
-
-            int[] result = ps.executeBatch();
-            for(int i = 0; i < result.length; i++) {
-                System.out.println("Index:" + i + " Result:" + result[i]);
+    public void testBatchInsert() throws Exception {
+        String url = BaseDbWriter.getConnectionString(clickHouseContainer.getHost(),
+                clickHouseContainer.getMappedPort(8123), "test");
+        String sql = "INSERT INTO employees(emp_no,birth_date,first_name,last_name,gender,hire_date) VALUES (?,?,?,?,?,?)";
+        String longName = "Long name with a comma, a quote ' and a line break\n".repeat(100);
+        try (Connection conn = DriverManager.getConnection(url, "default", "");
+                PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 1; i <= 4; i++) {
+                ps.setInt(1, i);
+                ps.setDate(2, java.sql.Date.valueOf("1970-01-01"));
+                ps.setString(3, "John" + i);
+                ps.setString(4, i == 3 ? longName : "Doe" + i);
+                ps.setString(5, "M");
+                ps.setDate(6, java.sql.Date.valueOf("2020-01-01"));
+                ps.addBatch();
             }
-        } catch (Exception e) {
-            System.out.println("Exception" + e);
+            Assert.assertArrayEquals(new int[]{1, 1, 1, 1}, ps.executeBatch());
+            try (var stmt = conn.createStatement();
+                    var rs = stmt.executeQuery("SELECT last_name FROM employees WHERE emp_no = 3")) {
+                Assert.assertTrue(rs.next());
+                Assert.assertEquals(longName, rs.getString(1));
+            }
         }
-
     }
 }

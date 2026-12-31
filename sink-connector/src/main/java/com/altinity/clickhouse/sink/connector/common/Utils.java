@@ -149,15 +149,8 @@ public class Utils {
      * @return Table Name
      */
     public static String getTableNameFromTopic(String topicName) {
-        String tableName = null;
-        // topic names is of the following format.
-        // hostname.dbName.tableName or hostname.dbName.schemaName.tableName
-        String[] splitName = topicName.split("\\.");
-        if(splitName.length >= 3) {
-            tableName = splitName[splitName.length - 1];
-        }
-        tableName = tableName.toLowerCase();
-        return tableName;
+        // Debezium uses dotted names. Kafka topics may also be unqualified.
+        return topicName.substring(topicName.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
     }
     /**
      * Function to valid table name passed in settings

@@ -6,6 +6,13 @@ import org.junit.jupiter.api.Test;
 public class SnowFlakeIdTest {
 
     @Test
+    public void zeroAndWrappedLowBits() {
+        Assert.assertEquals(0, SnowFlakeId.generate(1288834974657L, 0, false));
+        Assert.assertEquals(0, SnowFlakeId.generate(0, 1L << 22, true));
+        Assert.assertEquals((1L << 22) + 3, SnowFlakeId.generate(1, (1L << 22) + 3, true));
+    }
+
+    @Test
     public void testGenerate() throws InterruptedException {
        // 1666300948617
         long currentTimestamp = 1666717042727L;

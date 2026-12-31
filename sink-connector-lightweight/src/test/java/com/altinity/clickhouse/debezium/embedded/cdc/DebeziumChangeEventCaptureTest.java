@@ -9,7 +9,7 @@ import org.json.simple.parser.ParseException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.util.Arrays;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import java.util.List;
 
 import static org.junit.Assert.assertTrue;
@@ -62,68 +62,25 @@ public class DebeziumChangeEventCaptureTest {
         return kafkaConnectStruct;
     }
 
-    @Test
-    @DisplayName("Should assign unique sequence numbers within the same second")
-    public void shouldAssignUniqueSequenceNumbersWithinSameSecond() throws InterruptedException {
-        long currentTimestamp = System.currentTimeMillis();
-        // Define multiple ClickHouseStructs
-        ClickHouseStruct ch1 = new ClickHouseStruct(10, "topic_1", getKafkaStruct(), 2,
-                currentTimestamp, null,
-                getKafkaStruct(), null, ClickHouseConverter.CDC_OPERATION.CREATE);
-        ch1.setTs_ms(currentTimestamp);
-
-        ClickHouseStruct ch2 = new ClickHouseStruct(10, "topic_1", getKafkaStruct(), 2,
-                currentTimestamp + 100, null,
-                getKafkaStruct(), null, ClickHouseConverter.CDC_OPERATION.CREATE);
-        ch2.setTs_ms(currentTimestamp);
-
-        ClickHouseStruct ch3 = new ClickHouseStruct(10, "topic_1", getKafkaStruct(), 2,
-                currentTimestamp + 200, null,
-                getKafkaStruct(), null, ClickHouseConverter.CDC_OPERATION.CREATE);
-        ch3.setTs_ms(currentTimestamp);
-
-        ClickHouseStruct ch4 = new ClickHouseStruct(10, "topic_1", getKafkaStruct(), 2,
-                currentTimestamp + 300, null,
-                getKafkaStruct(), null, ClickHouseConverter.CDC_OPERATION.CREATE);
-        ch4.setTs_ms(currentTimestamp);
-
-        ClickHouseStruct ch5 = new ClickHouseStruct(10, "topic_1", getKafkaStruct(), 2,
-                currentTimestamp + 500, null,
-                getKafkaStruct(), null, ClickHouseConverter.CDC_OPERATION.CREATE);
-        ch5.setTs_ms(currentTimestamp);
-
-        Thread.sleep(1000);
-        ClickHouseStruct ch6 = new ClickHouseStruct(10, "topic_1", getKafkaStruct(), 2,
-                currentTimestamp + 1000, null,
-                getKafkaStruct(), null, ClickHouseConverter.CDC_OPERATION.CREATE);
-        ch6.setTs_ms(currentTimestamp);
-
-        // Make a list of ch1, ch2, ch3 and ch4
-        List<ClickHouseStruct> clickHouseStructs = Arrays.asList(ch1, ch2, ch3, ch4, ch5);
-        DebeziumChangeEventCapture.addVersion(clickHouseStructs);
-
-        Thread.sleep(1000);
-        // Add ch5 and ch6
-        List<ClickHouseStruct> clickHouseStructs2 = Arrays.asList(ch5, ch6);
-        DebeziumChangeEventCapture.addVersion(clickHouseStructs2);
-
-        // Check if the sequence numbers are unique
-        assertTrue(clickHouseStructs.get(0).getSequenceNumber() < clickHouseStructs.get(1).getSequenceNumber());
-        assertTrue(clickHouseStructs.get(1).getSequenceNumber() < clickHouseStructs.get(2).getSequenceNumber());
-        assertTrue(clickHouseStructs.get(2).getSequenceNumber() < clickHouseStructs.get(3).getSequenceNumber());
-
-
-        // Validate ch5 and ch6
-        assertTrue(clickHouseStructs2.get(0).getSequenceNumber() < clickHouseStructs2.get(1).getSequenceNumber());
-
-        assertTrue(clickHouseStructs.get(3).getSequenceNumber() < clickHouseStructs2.get(0).getSequenceNumber());
-
-
+    private ClickHouseStruct event(long sourceMillis) {
+        ClickHouseStruct event = new ClickHouseStruct(10, "topic", getKafkaStruct(), 2,
+                100L, null, getKafkaStruct(), null, ClickHouseConverter.CDC_OPERATION.CREATE);
+        event.setTs_ms(sourceMillis);
+        return event;
     }
 
     @Test
-    @DisplayName("Should reset sequence number when a second has passed")
-    public void shouldResetSequenceNumberWhenSecondHasPassed() {
-
+    void sequenceContinuesAcrossBatchesAndResetsAtNextSourceMillisecond() {
+        ClickHouseStruct first = event(3000);
+        ClickHouseStruct second = event(3000);
+        ClickHouseStruct third = event(3000);
+        ClickHouseStruct next = event(3001);
+        DebeziumChangeEventCapture.addVersion(List.of(event(2999), first, second));
+        DebeziumChangeEventCapture.addVersion(List.of());
+        DebeziumChangeEventCapture.addVersion(List.of(third, next));
+        assertEquals(0, first.getSequenceNumber());
+        assertEquals(1, second.getSequenceNumber());
+        assertEquals(2, third.getSequenceNumber());
+        assertEquals(0, next.getSequenceNumber());
     }
 }

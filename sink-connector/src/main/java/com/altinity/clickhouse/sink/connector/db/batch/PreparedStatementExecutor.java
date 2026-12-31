@@ -19,7 +19,6 @@ import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
-import org.apache.kafka.connect.errors.DataException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -28,11 +27,10 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.time.ZoneId;
-import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.altinity.clickhouse.sink.connector.db.batch.CdcOperation.getCdcSectionBasedOnOperation;
 
@@ -47,7 +45,9 @@ public class PreparedStatementExecutor {
 
     private ZoneId serverTimeZone;
 
-    private String databaseName;
+    private final String databaseName;
+    // This executor is scoped to a table batch. Parse each distinct type just once.
+    private final Map<String, ClickHouseDataType> parsedTypes = new HashMap<>();
 
     public PreparedStatementExecutor(String replacingMergeTreeDeleteColumn,
                                      String signColumn, String versionColumn,
@@ -103,29 +103,19 @@ public class PreparedStatementExecutor {
         return result;
     }
 
-    private boolean handle_single_record_with_null_value(ClickHouseStruct record,
-                                                  List<ClickHouseStruct> truncatedRecords,
-                                                  BlockMetaData bmd,
-                                                  Map.Entry<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>> entry,
-                                                  String tableName,
-                                                  Map<String, String> columnToDataTypeMap,
-                                                  ClickHouseSinkConnectorConfig config,
-                                                  PreparedStatement ps,
-                                                  DBMetadata.TABLE_ENGINE engine) throws Exception {
-
-        if(record.getDatabase() != null) {
-            databaseName = record.getDatabase();
-        }
+    private boolean addRecord(ClickHouseStruct record,
+                              BlockMetaData bmd,
+                              Map.Entry<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>> entry,
+                              String tableName,
+                              Map<String, String> columnToDataTypeMap,
+                              ClickHouseSinkConnectorConfig config,
+                              PreparedStatement ps,
+                              DBMetadata.TABLE_ENGINE engine) throws Exception {
 
         try {
             bmd.update(record);
         } catch (Exception e) {
             log.error("**** ERROR: updating Prometheus", e);
-        }
-
-        if (record.getCdcOperation().getOperation().equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.TRUNCATE.getOperation())) {
-            truncatedRecords.add(record);
-            return false;
         }
 
         CdcRecordState cdcState = getCdcSectionBasedOnOperation(record.getCdcOperation());
@@ -134,9 +124,6 @@ public class PreparedStatementExecutor {
             case CDC_RECORD_STATE_BEFORE:
                 insertPreparedStatement(entry.getKey().right, ps, record.getBeforeModifiedFields(), record, record.getBeforeStruct(),
                         true, config, columnToDataTypeMap, engine, tableName);
-                if (record.getAfterStruct() != null && record.getAfterModifiedFields() != null) {
-                    record.setCdcOperation(ClickHouseConverter.CDC_OPERATION.UPDATE);
-                }
                 break;
 
             case CDC_RECORD_STATE_AFTER:
@@ -145,7 +132,7 @@ public class PreparedStatementExecutor {
                 break;
 
             case CDC_RECORD_STATE_BOTH:
-                if (engine != null && (engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE.getEngine()) ||
+                if (record.getBeforeStruct() != null && engine != null && (engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE.getEngine()) ||
                         engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE.getEngine()) ||
                         engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine()))) {
                     insertPreparedStatement(entry.getKey().right, ps, record.getBeforeModifiedFields(), record, record.getBeforeStruct(),
@@ -156,7 +143,7 @@ public class PreparedStatementExecutor {
                 }
                 insertPreparedStatement(entry.getKey().right, ps, record.getAfterModifiedFields(), record, record.getAfterStruct(),
                         false, config, columnToDataTypeMap, engine, tableName);
-                // AFTER行的addBatch由调用方handle_single_record_with_null_value返回后执行
+                // AFTER行的addBatch由调用方addRecord返回后执行
                 break;
 
             default:
@@ -173,80 +160,44 @@ public class PreparedStatementExecutor {
                                           Connection conn, String tableName, Map<String, String> columnToDataTypeMap,
                                           DBMetadata.TABLE_ENGINE engine) throws Exception {
 
-        AtomicBoolean result = new AtomicBoolean(false);
-        long maxRecordsInBatch = config.getLong(ClickHouseSinkConnectorConfigVariables.BUFFER_MAX_RECORDS.toString());
-        List<ClickHouseStruct> failedRecords = new ArrayList<>();
-
-        // Split the records into batches.
-        Lists.partition(entry.getValue(), (int)maxRecordsInBatch).forEach(batch -> {
-
-            String databaseName = null;
-            ArrayList<ClickHouseStruct> truncatedRecords = new ArrayList<>();
-
-            DBMetadata metadata = new DBMetadata();
-            try (PreparedStatement ps = metadata.getPreparedStatement(conn, insertQuery)) {
-
-                for (ClickHouseStruct record : batch) {
-                    if (!handle_single_record_with_null_value(record, truncatedRecords, bmd, entry, tableName, columnToDataTypeMap,config,ps,engine)){
-                        continue;
-                    }
-                    ps.addBatch();
-                }
-
-                // ToDo: should we check for EXECUTE_FAILED
-                int[] batchResult = ps.executeBatch();
-
-                long taskId = config.getLong(ClickHouseSinkConnectorConfigVariables.TASK_ID.toString());
-                log.info("*************** EXECUTED BATCH Successfully " + "Records: " + batch.size() + "************** " +
-                        "task(" + taskId + ")" + " Thread ID: " +
-                        Thread.currentThread().getName() + " Result: " +
-                        batchResult.toString() + " Database: "
-                        + databaseName + " Table: " + tableName);
-                result.set(true);
-
-            } catch (Exception e) {
-                log.error(String.format("******* ERROR inserting Batch Database(%s), Table(%s) *****************",
-                        databaseName, tableName), e);
-                failedRecords.addAll(batch);
-            }
-            if (!truncatedRecords.isEmpty()) {
-                try {
-                    metadata.truncateTable(conn, databaseName, tableName);
-                } catch (SQLException e) {
-                    throw new RuntimeException(e);
-                }
-            }
-        });
-        // Retry failed records
-        if (!failedRecords.isEmpty()) {
-            DBMetadata metadata = new DBMetadata();
-            try (PreparedStatement ps = metadata.getPreparedStatement(conn, insertQuery)) {
-                ArrayList<ClickHouseStruct> truncatedRecords = new ArrayList<>();
-
-                for (ClickHouseStruct record : failedRecords) {
-                    if (!handle_single_record_with_null_value(record, truncatedRecords, bmd, entry, tableName,
-                            columnToDataTypeMap, config, ps, engine)) {
-                        continue;
-                    }
-                    ps.addBatch();
-                }
-                ps.executeBatch();
-
-                if (!truncatedRecords.isEmpty()) {
-                    metadata.truncateTable(conn, databaseName, tableName);
-                }
-
-            } catch (Exception e) {
-                Metrics.updateErrorCounters(topicName, entry.getValue().size());
-                log.error("Failed to retry failed records for database: {}, table: {}", databaseName, tableName, e);
-                return result.get();
-            }
-            log.info("**** retry failed record insert success ****");
-            result.set(true);
+        DBMetadata metadata = new DBMetadata();
+        if (entry.getValue().isEmpty()) {
+            return false;
         }
-        return result.get();
-    }
+        if (entry.getValue().get(0).getCdcOperation() == ClickHouseConverter.CDC_OPERATION.TRUNCATE) {
+            metadata.truncateTable(conn, databaseName, tableName);
+            return true;
+        }
 
+        int batchSize = Math.toIntExact(config.getLong(ClickHouseSinkConnectorConfigVariables.BUFFER_MAX_RECORDS.toString()));
+        for (List<ClickHouseStruct> batch : Lists.partition(entry.getValue(), batchSize)) {
+            // Retry the failed batch before advancing to later changes or committing offsets.
+            for (int attempt = 1; ; attempt++) {
+                try (PreparedStatement ps = metadata.getPreparedStatement(conn, insertQuery, databaseName)) {
+                    for (ClickHouseStruct record : batch) {
+                        if (!addRecord(record, bmd, entry, tableName,
+                                columnToDataTypeMap, config, ps, engine)) {
+                            return false;
+                        }
+                        ps.addBatch();
+                    }
+                    for (int status : ps.executeBatch()) {
+                        if (status == java.sql.Statement.EXECUTE_FAILED) {
+                            throw new SQLException("JDBC reported a failed row in the batch");
+                        }
+                    }
+                    break;
+                } catch (Exception failure) {
+                    log.error("Insert attempt {} failed for {}.{}", attempt, databaseName, tableName, failure);
+                    if (attempt >= 2) {
+                        Metrics.updateErrorCounters(topicName, batch.size());
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
 
     /**
      * @param ps
@@ -260,74 +211,31 @@ public class PreparedStatementExecutor {
                                         DBMetadata.TABLE_ENGINE engine, String tableName) throws Exception {
 
 
-        // int index = 1;
-        // Use this map's key natural ordering as the source of truth.
         for (Map.Entry<String, String> entry : columnNameToDataTypeMap.entrySet()) {
-            //for (Field f : fields) {
             String colName = entry.getKey();
-            //String colName = f.name();
-
-            if(colName == null) {
+            Integer index = columnNameToIndexMap.get(colName);
+            if (index == null) {
                 continue;
             }
-            if(columnNameToIndexMap == null) {
-                log.error("Column Name to Index map error");
+            // Missing connector metadata fields are normal. Avoid throwing a DataException per row.
+            Field f = struct.schema().field(colName);
+            if (f == null && !colName.equals(versionColumn) && !colName.equals(signColumn)
+                    && !colName.equals(replacingMergeTreeDeleteColumn)) {
+                f = getFieldByColumnName(fields, colName);
             }
-
-            int index = -1;
-            //int index = 1;
-            if(true == columnNameToIndexMap.containsKey(colName)) {
-                index = columnNameToIndexMap.get(colName);
-            } else {
-                log.error("***** Column index missing for column ****" + colName);
-                continue;
-            }
-
-            //String colName = entry.getKey();
-
-            //ToDO: Setting null to a non-nullable field)
-            // will throw an error.
-            // If the Received column is not a clickhouse column
-            try {
-                Object value = struct.get(colName);
-                if (value == null) {
-                    ps.setNull(index, Types.OTHER);
-                    continue;
-                }
-            } catch (DataException e) {
-                // Struct .get throws a DataException
-                // if the field is not present.
-                // If the record was not supplied, we need to set it as null.
-                // Ignore version and sign columns.
-                if(colName.equalsIgnoreCase(versionColumn) || colName.equalsIgnoreCase(signColumn) ||
-                        colName.equalsIgnoreCase(replacingMergeTreeDeleteColumn)) {
-
-                } else {
-                    log.error(String.format("********** ERROR: Database(%s), Table(%s), ClickHouse column %s not present in source ************", databaseName, tableName, colName));
-                    log.error(String.format("********** ERROR: Database(%s), Table(%s), Setting column %s to NULL might fail for non-nullable columns ************", databaseName, tableName, colName));
-                }
+            // Kafka Struct.get replaces an explicit SQL NULL with the schema default.
+            Object value = f == null ? null : struct.getWithoutDefault(f.name());
+            if (value == null) {
                 ps.setNull(index, Types.OTHER);
                 continue;
             }
-
-            if (!columnNameToDataTypeMap.containsKey(colName)) {
-                log.error(" ***** ERROR: Column:{} not found in ClickHouse", colName);
-                continue;
-            }
-            //for (Map.Entry<String, String> entry : this.columnNameToDataTypeMap.entrySet()) {
-
-            //ToDo: Map the Clickhouse types as a Enum.
-
-
-            Field f = getFieldByColumnName(fields, colName);
             Schema.Type type = f.schema().type();
             String schemaName = f.schema().name();
-            Object value = struct.get(f);
             if(type == Schema.Type.ARRAY) {
                 schemaName = f.schema().valueSchema().type().name();
             }
-            // This will throw an exception, unknown data type.
-            ClickHouseDataType chDataType = getClickHouseDataType(colName, columnNameToDataTypeMap);
+            ClickHouseDataType chDataType = parsedTypes.computeIfAbsent(entry.getValue(),
+                    ignored -> getClickHouseDataType(colName, columnNameToDataTypeMap));
 
             if(false == ClickHouseDataTypeMapper.convert(type, schemaName, value, index, ps, config, chDataType, serverTimeZone)) {
                 log.error(String.format("**** DATA TYPE NOT HANDLED type(%s), name(%s), column name(%s)", type.toString(),
@@ -349,7 +257,7 @@ public class PreparedStatementExecutor {
 
         // Sign column.
         //String signColumn = this.config.getString(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_TABLE_SIGN_COLUMN);
-        if(engine != null && engine.getEngine() == DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE.getEngine() &&
+        if(engine == DBMetadata.TABLE_ENGINE.COLLAPSING_MERGE_TREE &&
                 signColumn != null)
             if (columnNameToDataTypeMap.containsKey(signColumn) && columnNameToIndexMap.containsKey(signColumn)) {
                 int signColumnIndex = columnNameToIndexMap.get(signColumn);
@@ -369,9 +277,8 @@ public class PreparedStatementExecutor {
 
         // Version column.
         //String versionColumn = this.config.getString(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_TABLE_VERSION_COLUMN);
-        if(engine != null &&
-                (engine.getEngine() == DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE.getEngine() ||
-                        engine.getEngine() == DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine())
+        if ((engine == DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE ||
+                engine == DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE)
                 && versionColumn != null) {
             if (columnNameToDataTypeMap.containsKey(versionColumn)) {
 
@@ -420,7 +327,7 @@ public class PreparedStatementExecutor {
      *   跨毫秒的先后由高位的 ts_ms 保证, 低位只需毫秒内严格递增:
      *   AFTER(2K+1) > BEFORE(2K), 同一毫秒内超过 2^21 条变更才会回绕
      */
-    private long calculateVersionId(ClickHouseStruct record, boolean beforeSection,
+    static long calculateVersionId(ClickHouseStruct record, boolean beforeSection,
                                     ClickHouseSinkConnectorConfig config) {
         if (record.getGtid() != -1) {
             long base;
@@ -437,8 +344,9 @@ public class PreparedStatementExecutor {
             }
             return base + orderComponent + (beforeSection ? 0 : 1);
         }
-        return SnowFlakeId.generate(record.getTs_ms(),
-                record.getSequenceNumber() * 2L + (beforeSection ? 0 : 1), false);
+        // Kafka Connect records bypass the embedded engine's addVersion step.
+        long sequence = record.getSequenceNumber() >= 0 ? record.getSequenceNumber() : record.getKafkaOffset();
+        return SnowFlakeId.generate(record.getTs_ms(), sequence * 2L + (beforeSection ? 0 : 1), false);
     }
 
     /**
@@ -449,7 +357,7 @@ public class PreparedStatementExecutor {
      * @return
      */
     private Field getFieldByColumnName(List<Field> fields, String colName) {
-        // ToDo: Change it to a map so that multiple loops are avoided
+        if (fields == null) return null;
         Field matchingField = null;
         for (Field f : fields) {
             if (f.name().equalsIgnoreCase(colName)) {

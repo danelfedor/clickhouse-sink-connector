@@ -1,103 +1,53 @@
 package com.altinity.clickhouse.sink.connector.db;
 
-import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
-import org.junit.Assert;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-public class QueryFormatterTest {
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
-    static Map<String, String> columnNameToDataTypesMap = new HashMap<>();
+class QueryFormatterTest {
+    private final Map<String, String> columns = new LinkedHashMap<>();
+    private final List<Field> fields = List.of(new Field("customerName", 0, Schema.STRING_SCHEMA),
+            new Field("quantity", 1, Schema.INT32_SCHEMA));
 
-    static List<Field> fields = new ArrayList<>();
-
-    @BeforeAll
-    public static void initialize() {
-        columnNameToDataTypesMap.put("customerName", "String");
-        columnNameToDataTypesMap.put("occupation", "String");
-        columnNameToDataTypesMap.put("quantity", "UInt32");
-        columnNameToDataTypesMap.put("_topic", "String");
-
-        fields.add(new Field("customerName", 0, Schema.STRING_SCHEMA));
-        fields.add(new Field("occupation", 1, Schema.STRING_SCHEMA));
-        fields.add(new Field("quantity", 2, Schema.INT32_SCHEMA));
-        fields.add(new Field("amount", 3, Schema.FLOAT64_SCHEMA));
-        fields.add(new Field("employed", 4, Schema.BOOLEAN_SCHEMA));
-        fields.add(new Field("transaction", 5, Schema.INT32_SCHEMA));
-        fields.add(new Field("Min Value", 6, Schema.INT32_SCHEMA));
-        fields.add(new Field("Null Value", 7, Schema.INT32_SCHEMA));
+    QueryFormatterTest() {
+        columns.put("customerName", "String");
+        columns.put("_topic", "String");
+        columns.put("quantity", "UInt32");
     }
-    @Test
-    public void testGetInsertQueryUsingInputFunctionWithKafkaMetaDataEnabled() {
-        QueryFormatter qf = new QueryFormatter();
 
-        String tableName = "products";
-        boolean includeKafkaMetaData = true;
-        boolean includeRawData = false;
-
-        MutablePair<String, Map<String, Integer>> response =  qf.getInsertQueryUsingInputFunction(tableName, fields, columnNameToDataTypesMap, includeKafkaMetaData, includeRawData,
-                null, "employees");
-
-        String expectedQuery  = "insert into `products`(`occupation`,`quantity`,`_topic`,`customerName`) select `occupation`,`quantity`,`_topic`,`customerName` from input('`occupation` String,`quantity` UInt32,`_topic` String,`customerName` String')";
-        //System.out.println("Kafka metadata enabled Processed Query:" + expectedQuery);
-
-        Assert.assertTrue(response.left.equalsIgnoreCase(expectedQuery));
-
+    private void checkInsert(boolean metadata, boolean raw, String rawColumn, String sql, Map<String, Integer> indices) {
+        var result = new QueryFormatter().getInsertQueryUsingInputFunction("products", fields, columns,
+                metadata, raw, rawColumn, "employees");
+        assertEquals(sql, result.left.trim());
+        assertEquals(indices, result.right);
     }
 
     @Test
-    public void testGetInsertQueryUsingInputFunctionWithKafkaMetaDataDisabled() {
-        QueryFormatter qf = new QueryFormatter();
-
-        String tableName = "products";
-        boolean includeKafkaMetaData = false;
-        boolean includeRawData = false;
-
-        MutablePair<String, Map<String, Integer>> response =  qf.getInsertQueryUsingInputFunction(tableName, fields, columnNameToDataTypesMap,
-                includeKafkaMetaData, includeRawData, null, "employees");
-
-        String expectedQuery = "insert into `products`(`occupation`,`quantity`,`customerName`) select `occupation`,`quantity`,`customerName` from input('`occupation` String,`quantity` UInt32,`customerName` String')";
-
-        System.out.println("Kafka metadata disabled Processed Query:" + expectedQuery);
-        //Assert.assertTrue(response.left.equalsIgnoreCase(expectedQuery));
+    void includesKafkaMetadata() {
+        checkInsert(true, false, null, "insert into `products`(`customerName`,`_topic`,`quantity`) values(?,?,?)",
+                Map.of("customerName", 1, "_topic", 2, "quantity", 3));
     }
 
     @Test
-    public void testGetInsertQueryUsingInputFunctionWithRawDataEnabledButRawColumnNotProvided() {
-        QueryFormatter qf = new QueryFormatter();
-
-        String tableName = "products";
-        boolean includeKafkaMetaData = false;
-        boolean includeRawData = true;
-
-        MutablePair<String, Map<String, Integer>> response =  qf.getInsertQueryUsingInputFunction(tableName, fields, columnNameToDataTypesMap,
-                includeKafkaMetaData, includeRawData, null, "customer");
-
-        String expectedQuery = "insert into `products`(`occupation`,`quantity`,`customerName`) select `occupation`,`quantity`,`customerName` from input('`occupation` String,`quantity` UInt32,`customerName` String')";
-
-        Assert.assertTrue(response.left.equalsIgnoreCase(expectedQuery));
+    void skipsDisabledColumnsAndMissingRawColumn() {
+        String sql = "insert into `products`(`customerName`,`quantity`) values(?,?)";
+        var indices = Map.of("customerName", 1, "quantity", 2);
+        checkInsert(false, false, null, sql, indices);
+        checkInsert(false, true, null, sql, indices);
+        columns.put("raw_column", "String");
+        checkInsert(false, false, "raw_column", sql, indices);
     }
+
     @Test
-    public void testGetInsertQueryUsingInputFunctionWithRawDataEnabledButRawColumnProvided() {
-        QueryFormatter qf = new QueryFormatter();
-
-        String tableName = "products";
-        boolean includeKafkaMetaData = false;
-        boolean includeRawData = true;
-
-        columnNameToDataTypesMap.put("raw_column", "String");
-        MutablePair<String, Map<String, Integer>> response =  qf.getInsertQueryUsingInputFunction(tableName, fields, columnNameToDataTypesMap,
-                includeKafkaMetaData, includeRawData, "raw_column", "customer2");
-
-        String expectedQuery = "insert into `products`(`raw_column`,`occupation`,`quantity`,`customerName`) select `raw_column`,`occupation`,`quantity`,`customerName` from input('`raw_column` String,`occupation` String,`quantity` UInt32,`customerName` String')";
-        //String expectedQuery = "insert into products(customerName,occupation,quantity,raw_column) select customerName,occupation,quantity,raw_column from input('customerName String,occupation String,quantity UInt32,raw_column String')";
-        Assert.assertTrue(response.left.equalsIgnoreCase(expectedQuery));
+    void includesConfiguredRawColumn() {
+        columns.put("raw_column", "String");
+        checkInsert(false, true, "raw_column", "insert into `products`(`customerName`,`quantity`,`raw_column`) values(?,?,?)",
+                Map.of("customerName", 1, "quantity", 2, "raw_column", 3));
     }
 }

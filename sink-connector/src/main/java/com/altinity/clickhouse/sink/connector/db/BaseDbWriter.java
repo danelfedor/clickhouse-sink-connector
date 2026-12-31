@@ -63,8 +63,11 @@ public class BaseDbWriter {
         // Iterate through splitProperties and convert to Properties.
         Properties properties = new Properties();
         Arrays.stream(splitProperties).forEach(property -> {
-            String[] keyValue = property.split("=");
-            properties.setProperty(keyValue[0], keyValue[1]);
+            String[] keyValue = property.split("=", 2);
+            if (keyValue.length != 2 || keyValue[0].trim().isEmpty()) {
+                throw new IllegalArgumentException("Expected JDBC parameters in key=value format");
+            }
+            properties.setProperty(keyValue[0].trim(), keyValue[1]);
         });
 
         return properties;
@@ -98,7 +101,7 @@ public class BaseDbWriter {
         String jdbcParams = "";
         Connection conn = null;
         if(config != null) {
-            config.getString(ClickHouseSinkConnectorConfigVariables.JDBC_PARAMETERS.toString());
+            jdbcParams = config.getString(ClickHouseSinkConnectorConfigVariables.JDBC_PARAMETERS.toString());
         }
         try {
             Properties properties = new Properties();
@@ -107,12 +110,16 @@ public class BaseDbWriter {
             // Set the http connection provider to HTTP_URL_CONNECTION if connection pool is enabled.
             properties.setProperty("http_connection_provider", "HTTP_URL_CONNECTION");
             if(!jdbcParams.isEmpty()) {
-                log.info("**** JDBC PARAMS from configuration:" + jdbcParams);
                 Properties userProps = splitJdbcProperties(jdbcParams);
                 properties.putAll(userProps);
             }
-            // Add username/password to the url.
-            url = url + "?user=" + userName + "&password=" + password;
+            // Keep credentials out of the URL and preserve special characters.
+            if (userName != null && !userName.isEmpty()) {
+                properties.setProperty("user", userName);
+            }
+            if (password != null) {
+                properties.setProperty("password", password);
+            }
 
             SinkConnectorDataSource dataSource = new SinkConnectorDataSource(url, properties, null);
             // Get connection from the pool.

@@ -114,30 +114,37 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
     public void enterColumnCreateTable(MySqlParser.ColumnCreateTableContext columnCreateTableContext) {
         StringBuilder orderByColumns = new StringBuilder();
         StringBuilder partitionByColumn = new StringBuilder();
-        parseCreateTable(columnCreateTableContext, orderByColumns, partitionByColumn);
-        // Check if the destination is ReplicatedReplacingMergeTree.
-        boolean isReplicatedReplacingMergeTree = config.getBoolean(ClickHouseSinkConnectorConfigVariables
-                .AUTO_CREATE_TABLES_REPLICATED.toString());
-        this.query.append("`").append(VERSION_COLUMN).append("` ").append(VERSION_COLUMN_DATA_TYPE).append(",");
-        this.query.append("`").append(IS_DELETED_COLUMN).append("` ").append(IS_DELETED_COLUMN_DATA_TYPE);
-        this.query.append(")");
-        if(isReplicatedReplacingMergeTree == true) {
-            this.query.append(String.format("Engine=ReplicatedReplacingMergeTree(%s, %s, %s)", CLUSTER_STR, VERSION_COLUMN, IS_DELETED_COLUMN));
-        } else
-            this.query.append(" Engine=ReplacingMergeTree(").append(VERSION_COLUMN).append(",").append(IS_DELETED_COLUMN).append(")");
-
-        if(partitionByColumn.length() > 0) {
-            this.query.append(Constants.PARTITION_BY).append(" ").append(partitionByColumn);
-        }
-        if(orderByColumns.length() == 0) {
-        this.query.append(Constants.ORDER_BY_TUPLE);
+        Set<String> sourceColumns = parseCreateTable(columnCreateTableContext, orderByColumns, partitionByColumn);
+        boolean replicated = config.getBoolean(ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED.toString());
+        if (orderByColumns.isEmpty()) {
+            // Column definitions end in a comma to allow appending the version and delete fields.
+            if (query.charAt(query.length() - 1) == ',') {
+                query.setLength(query.length() - 1);
+            }
+            query.append(")").append(keylessEngine(replicated));
         } else {
-            this.query.append(Constants.ORDER_BY).append(orderByColumns.toString());
+            String versionColumn = availableColumnName(VERSION_COLUMN, sourceColumns);
+            String deleteColumn = availableColumnName(IS_DELETED_COLUMN, sourceColumns);
+            query.append("`").append(versionColumn).append("` ").append(VERSION_COLUMN_DATA_TYPE).append(",");
+            query.append("`").append(deleteColumn).append("` ").append(IS_DELETED_COLUMN_DATA_TYPE).append(")");
+            if (replicated) {
+                query.append(String.format("Engine=ReplicatedReplacingMergeTree(%s, %s, %s)", CLUSTER_STR, versionColumn, deleteColumn));
+            } else {
+                query.append(" Engine=ReplacingMergeTree(").append(versionColumn).append(",").append(deleteColumn).append(")");
+            }
         }
-        this.query.append(STORAGE_POLICY);
+        if (!partitionByColumn.isEmpty()) {
+            query.append(Constants.PARTITION_BY).append(" ").append(partitionByColumn);
+        }
+        if (orderByColumns.isEmpty()) {
+            query.append(Constants.ORDER_BY_TUPLE);
+        } else {
+            query.append(Constants.ORDER_BY).append(orderByColumns);
+        }
+        query.append(STORAGE_POLICY);
     }
 
-    private void parseCreateTable(MySqlParser.CreateTableContext ctx, StringBuilder orderByColumns,
+    private Set<String> parseCreateTable(MySqlParser.CreateTableContext ctx, StringBuilder orderByColumns,
                                   StringBuilder partitionByColumns) {
         List<ParseTree> pt = ctx.children;
         Set<String> columnNames = new HashSet<>();
@@ -195,6 +202,7 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
                 }
             }
         }
+        return columnNames;
     }
 
     /**
@@ -215,9 +223,10 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
         for (ParseTree colDefTree : ((MySqlParser.ColumnDeclarationContext) subtree).children) {
             if (colDefTree instanceof MySqlParser.FullColumnNameContext) {
                 columnName = colDefTree.getText();
+                columnNames.add(columnName.replace("`", ""));
                 this.query.append(columnName).append(" ");
             } else if (colDefTree instanceof MySqlParser.ColumnDefinitionContext) {
-                String colDataTypeDefinition = colDefTree.getText();
+                String colDataTypeDefinition = ((MySqlParser.ColumnDefinitionContext) colDefTree).dataType().getText();
 
                 colDataType = getClickHouseDataType(colDataTypeDefinition, colDefTree, columnName);
                 columnComment = null;
@@ -232,7 +241,6 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
                         }
                     } else if (colDefinitionChildTree instanceof MySqlParser.PrimaryKeyColumnConstraintContext) {
                         for(ParseTree primaryKeyTree: ((MySqlParser.PrimaryKeyColumnConstraintContext) colDefinitionChildTree).children) {
-                            System.out.println(primaryKeyTree.getText());
                             orderByColumns.append(columnName);
                             break;
                         }
@@ -262,7 +270,7 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
                     } else
                         this.query.append(colDataType);
 
-                    this.query.append(commentClause).append(" ").append(Constants.ALIAS).append(" ").append(generatedColumn).append(",");
+                    this.query.append(" ").append(Constants.ALIAS).append(" ").append(generatedColumn).append(commentClause).append(",");
                     continue;
                 }
 
@@ -276,7 +284,6 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
                     // 非nullable列不输出NOT NULL修饰符(ClickHouse列默认NOT NULL, 部分解析器不支持该语法)
                     this.query.append(colDataType).append(commentClause).append(",");
                 }
-                columnNames.add(columnName);
             }
         }
     }
@@ -307,7 +314,7 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
             }
         }  // datetime(6)
         else if(parsedDataType.contains("(") && parsedDataType.contains(")") &&
-                (containsIgnoreCase(parsedDataType, "datetime") || containsIgnoreCase(parsedDataType, "timestamp"))){
+                (dt.jdbcType() == java.sql.Types.TIME || containsIgnoreCase(parsedDataType, "datetime") || containsIgnoreCase(parsedDataType, "timestamp"))){
             try {
                 precision = Integer.parseInt(parsedDataType.substring(parsedDataType.indexOf("(") + 1, parsedDataType.indexOf(")")));
             } catch(Exception e) {
@@ -414,7 +421,7 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
                     newColumnName = newColumnChild.getText();
                 }
             } else if (columnChild instanceof MySqlParser.ColumnDefinitionContext) {
-                String colDataTypeDefinition = (columnChild.getText());
+                String colDataTypeDefinition = ((MySqlParser.ColumnDefinitionContext) columnChild).dataType().getText();
                 columnType = getClickHouseDataType(colDataTypeDefinition, columnChild, columnName);
                 for (ParseTree columnDefChild : ((MySqlParser.ColumnDefinitionContext) columnChild).children) {
                     if (columnDefChild instanceof MySqlParser.NullColumnConstraintContext) {
@@ -447,27 +454,14 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
             }
         }
         // if null is not explicitly set.
-        if (!nullExplicitlySet) {
+        if (!nullExplicitlySet && writer != null) {
             try {
-                if(writer == null) {
-                    log.error("Error with DB connection");
-                    throw new SQLException("Error with DB connection");
-                }
-                else {
-                    Map<String, Boolean> isNullableList = dbMetadata.getColumnsIsNullableForTable(tableName, writer.getConnection(), databaseName);
-                    if (isNullableList.get(columnName) != null && isNullableList.get(columnName)) {
-                        isNullColumn = true;
-                    } else if (isNullableList.get(columnName) == null) {
-                        isNullColumn = true;
-                    } else {
-                        isNullColumn = false;
-                    }
-                }
-            } catch (Exception e) {
+                Map<String, Boolean> columns = dbMetadata.getColumnsIsNullableForTable(
+                        tableName, writer.getConnection(), databaseName);
+                isNullColumn = columns.getOrDefault(columnName, true);
+            } catch (SQLException e) {
                 log.error("Error retrieving NULL column schema from ClickHouse", e);
             }
-            // Check if the column scehma is nullable from ClickHouse.
-                // Map<String, Boolean> isNullableList = dbMetadata.getColumnsIsNullableForTable(tableName, writer.getConnection(), databaseName);
         }
         if (columnName != null && columnType != null)
             if (isNullColumn) {
@@ -643,31 +637,13 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
     @Override
     public void enterDropTable(MySqlParser.DropTableContext dropTableContext) {
         log.debug("DROP TABLE enter");
-        String tableName;
-        this.query.append(Constants.DROP_TABLE).append(" ");
-        for (ParseTree child : dropTableContext.children) {
-            if (child instanceof MySqlParser.TablesContext) {
-                for (ParseTree tableNameChild : ((MySqlParser.TablesContext) child).children) {
-                    if (tableNameChild instanceof MySqlParser.TableNameContext) {
-                        //this.query.append(tableNameChild.getText().toLowerCase());
-                        tableName = tableNameChild.getText().toLowerCase();
-                        if (tableName.contains(".")) {
-                            tableName = tableName.split("\\.")[1];
-                        }
-                        this.query.append(databaseName).append(".").append(tableName);
-                    } else if (tableNameChild instanceof TerminalNodeImpl) {
-                        //this.query.append(tableNameChild.getText().toLowerCase());
-                        tableName = tableNameChild.getText().toLowerCase();
-                        if (tableName.contains(".")) {
-                            tableName = tableName.split("\\.")[1];
-                        }
-                        this.query.append(databaseName).append(".").append(tableName);
-                    }
-                }
-            }
+        StringJoiner tables = new StringJoiner(",");
+        for (TableNameContext table : dropTableContext.tables().tableName()) {
+            String name = table.getText().toLowerCase(Locale.ROOT);
+            tables.add(databaseName + "." + name.substring(name.lastIndexOf('.') + 1));
         }
+        this.query.append(Constants.DROP_TABLE).append(" ").append(tables);
     }
-
 
     @Override
     public void enterRenameTable(MySqlParser.RenameTableContext renameTableContext) {

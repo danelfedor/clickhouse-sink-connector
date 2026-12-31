@@ -93,15 +93,15 @@ public class DebeziumConverterTest {
 
         // DateTime64 and UTC timezone
         String formattedTimestamp = DebeziumConverter.MicroTimestampConverter.convert(timestampEpoch, ZoneId.of("UTC"), ClickHouseDataType.DateTime64);
-        Assert.assertTrue(formattedTimestamp.equalsIgnoreCase("1900-01-01 00:00:00.00000000"));
+        Assert.assertTrue(formattedTimestamp.equalsIgnoreCase("1000-01-01 00:01:00.00000000"));
 
         // DateTime64 and America/Chicago timezone.
         String formattedTimestampChicagoTZ = DebeziumConverter.MicroTimestampConverter.convert(timestampEpoch, ZoneId.of("America/Chicago"), ClickHouseDataType.DateTime64);
-        Assert.assertTrue(formattedTimestampChicagoTZ.equalsIgnoreCase("1899-12-31 18:00:00.00000000"));
+        Assert.assertTrue(formattedTimestampChicagoTZ.equalsIgnoreCase("0999-12-31 18:10:24.00000000"));
 
         // DateTime64 and America/Los Angeles timezone.
         String formattedTimestampLATZ = DebeziumConverter.MicroTimestampConverter.convert(timestampEpoch, ZoneId.of("America/Los_Angeles"), ClickHouseDataType.DateTime64);
-        Assert.assertTrue(formattedTimestampLATZ.equalsIgnoreCase("1899-12-31 16:00:00.00000000"));
+        Assert.assertTrue(formattedTimestampLATZ.equalsIgnoreCase("0999-12-31 16:08:02.00000000"));
 
         // DateTime32 and UTC timezone
         String formattedTimestampDate32 = DebeziumConverter.MicroTimestampConverter.convert(timestampEpoch, ZoneId.of("UTC"), ClickHouseDataType.DateTime);
@@ -124,15 +124,15 @@ public class DebeziumConverterTest {
 
         // DateTime64 and UTC timezone
         String formattedTimestamp = DebeziumConverter.MicroTimestampConverter.convert(timestampEpoch, ZoneId.of("UTC"), ClickHouseDataType.DateTime64);
-        Assert.assertTrue(formattedTimestamp.equalsIgnoreCase("2299-12-31 23:59:59.00000000"));
+        Assert.assertTrue(formattedTimestamp.equalsIgnoreCase("3000-01-01 00:01:00.00000000"));
 
         // DateTime64 and America/Chicago timezone.
         String formattedTimestampChicagoTZ = DebeziumConverter.MicroTimestampConverter.convert(timestampEpoch, ZoneId.of("America/Chicago"), ClickHouseDataType.DateTime64);
-        Assert.assertTrue(formattedTimestampChicagoTZ.equalsIgnoreCase("2299-12-31 17:59:59.00000000"));
+        Assert.assertTrue(formattedTimestampChicagoTZ.equalsIgnoreCase("2999-12-31 18:01:00.00000000"));
 
         // DateTime64 and America/Los Angeles timezone.
         String formattedTimestampLATZ = DebeziumConverter.MicroTimestampConverter.convert(timestampEpoch, ZoneId.of("America/Los_Angeles"), ClickHouseDataType.DateTime64);
-        Assert.assertTrue(formattedTimestampLATZ.equalsIgnoreCase("2299-12-31 15:59:59.00000000"));
+        Assert.assertTrue(formattedTimestampLATZ.equalsIgnoreCase("2999-12-31 16:01:00.00000000"));
 
         // DateTime32 and UTC timezone
         String formattedTimestampDate32 = DebeziumConverter.MicroTimestampConverter.convert(timestampEpoch, ZoneId.of("UTC"), ClickHouseDataType.DateTime);
@@ -208,22 +208,25 @@ public class DebeziumConverterTest {
         String formattedTimestamp3 = DebeziumConverter.ZonedTimestampConverter.convert("2038-01-19T03:14:07.99Z", ZoneId.of("UTC"));
         Assert.assertTrue(formattedTimestamp3.equalsIgnoreCase("2038-01-19 03:14:07.990000"));
 
-        // Test max limit
+        Assert.assertEquals("9999-12-31 23:59:59.999999",
+                DebeziumConverter.ZonedTimestampConverter.convert("9999-12-31T23:59:59.999999Z", ZoneOffset.UTC));
+
+        // Preserve years beyond the old 2299 limit.
         String formattedTimestamp4 = DebeziumConverter.ZonedTimestampConverter.convert("2338-01-19T03:14:07.99Z", ZoneId.of("UTC"));
-        Assert.assertTrue(formattedTimestamp4.equalsIgnoreCase("2299-12-31 23:59:59.000000"));
+        Assert.assertTrue(formattedTimestamp4.equalsIgnoreCase("2338-01-19 03:14:07.990000"));
     }
 
     @Test
     public void testMicroTimeConverter() {
 
-        Object timeInMicroSeconds = LocalTime.of(10, 1, 1, 1).toEpochSecond(LocalDate.now(), ZoneOffset.UTC);
-        String formattedTime = DebeziumConverter.MicroTimeConverter.convert(timeInMicroSeconds);
-
-       // Assert.assertTrue(formattedTime.equalsIgnoreCase("00:28:21.424861"));
-
-        Object timePacificTZ = ZonedDateTime.of(2024, 1, 1, 1, 1, 1, 1, ZoneId.of("America/Los_Angeles")).toEpochSecond() * 1000 * 1000;
-        String formattedTimePacificTZ = DebeziumConverter.MicroTimeConverter.convert(timePacificTZ);
-        Assert.assertTrue(formattedTimePacificTZ.equalsIgnoreCase("09:01:01.000000"));
+        Assert.assertEquals("17:00:00", DebeziumConverter.MicroTimeConverter.convert(
+                61_200_000_000L, ClickHouseDataType.Time));
+        Assert.assertEquals("00:00:00", DebeziumConverter.MicroTimeConverter.convert(0L, ClickHouseDataType.Time));
+        Assert.assertEquals("25:01:02.123456", DebeziumConverter.MicroTimeConverter.convert(90_062_123_456L));
+        Assert.assertEquals("-00:00:00.000001", DebeziumConverter.MicroTimeConverter.convert(-1L));
+        Assert.assertEquals("-25:01:02", DebeziumConverter.TimeConverter.convert(-90_062_000));
+        Assert.assertEquals("17:00:00.123000", DebeziumConverter.TimeConverter.convert(
+                61_200_123, ClickHouseDataType.Time64));
     }
 
 

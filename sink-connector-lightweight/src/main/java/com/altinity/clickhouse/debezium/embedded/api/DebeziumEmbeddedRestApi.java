@@ -126,16 +126,16 @@ public class DebeziumEmbeddedRestApi {
             }
 
             if(userProperties.size() > 0) {
-                log.info("User Overridden properties: " + userProperties);
+                log.info("Overridden property names: {}", userProperties.stringPropertyNames());
             }
 
             DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
             HikariDataSource  ds = HikariDbSource.getInstance(SYSTEM_DB);
-            Connection connection = ds.getConnection();
-            debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config, finalProps1, binlogFile, binlogPosition,
-                    gtid);
-            connection.close();
-            log.info("Received update-binlog request: " + body);
+            try (Connection connection = ds.getConnection()) {
+                debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config, finalProps1,
+                        binlogFile, binlogPosition, gtid);
+            }
+            log.info("Processed binlog update request");
         });
         //Delete offsets
         app.delete("/schema-history", ctx -> {
@@ -167,10 +167,10 @@ public class DebeziumEmbeddedRestApi {
 
             DebeziumJdbcStorageOperations debeziumJdbcStorageOperations = new DebeziumJdbcStorageOperations();
             HikariDataSource  ds = HikariDbSource.getInstance(SYSTEM_DB);
-            Connection connection = ds.getConnection();
-            debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config, finalProps1, lsn);
-            connection.close();
-            log.info("Received update-binlog request: " + body);
+            try (Connection connection = ds.getConnection()) {
+                debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config, finalProps1, lsn);
+            }
+            log.info("Processed LSN update request");
         });
 
         Properties finalProps = props;

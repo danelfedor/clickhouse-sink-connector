@@ -11,7 +11,7 @@ import java.math.BigDecimal;
 import java.sql.Date;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
-import java.time.temporal.ChronoUnit;
+import java.util.Locale;
 
 import static java.time.Instant.ofEpochMilli;
 
@@ -23,34 +23,35 @@ public class DebeziumConverter {
     private static final Logger log = LogManager.getLogger(DebeziumConverter.class);
 
 
+    // MySQL TIME is a signed duration, not an instant. LocalTime would wrap at 24 hours.
+    private static String formatDuration(long micros, boolean fractional) {
+        long seconds = Math.abs(micros / MICROS_IN_SEC);
+        long fraction = Math.abs(micros % MICROS_IN_SEC);
+        String sign = micros < 0 && (fractional || seconds != 0) ? "-" : "";
+        String time = String.format(Locale.ROOT, "%s%02d:%02d:%02d", sign,
+                seconds / 3600, seconds / 60 % 60, seconds % 60);
+        return fractional ? time + String.format(Locale.ROOT, ".%06d", fraction) : time;
+    }
+
     public static class MicroTimeConverter {
-        /**
-         * Function to convert Long(Epoch)
-         * to Formatted String(Time)
-         * @param value
-         * @return
-         */
         public static String convert(Object value) {
+            return convert(value, ClickHouseDataType.Time64);
+        }
 
-            Instant i = Instant.EPOCH.plus((Long) value, ChronoUnit.MICROS);
-
-            LocalTime time = i.atZone(ZoneOffset.UTC).toLocalTime();
-            String formattedSecondsTimestamp= time.format(DateTimeFormatter.ofPattern("HH:mm:ss.SSSSSS"));
-
-            return formattedSecondsTimestamp;
+        public static String convert(Object value, ClickHouseDataType destination) {
+            // A nullable Time input silently turns strings with a fractional suffix into NULL.
+            return formatDuration(((Number) value).longValue(), destination != ClickHouseDataType.Time);
         }
     }
 
     public static class TimeConverter {
         public static String convert(Object value) {
-            long millis = ((Number) value).longValue();
-            boolean negative = millis < 0;
-            long absMillis = Math.abs(millis);
-            long totalSeconds = absMillis / 1000;
-            long hours = totalSeconds / 3600;
-            long minutes = (totalSeconds % 3600) / 60;
-            long seconds = totalSeconds % 60;
-            return String.format("%s%02d:%02d:%02d", negative ? "-" : "", hours, minutes, seconds);
+            return convert(value, ClickHouseDataType.Time);
+        }
+
+        public static String convert(Object value, ClickHouseDataType destination) {
+            return formatDuration(((Number) value).longValue() * MICROS_IN_MILLI,
+                    destination == ClickHouseDataType.Time64);
         }
     }
 

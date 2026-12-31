@@ -14,25 +14,21 @@ import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.altinity.clickhouse.sink.connector.model.DBCredentials;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.sql.Connection;
-import java.sql.SQLException;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 public class ClickHouseBatchWriter {
 
     private final ClickHouseSinkConnectorConfig config;
-
-    // Connection that will be used to create
-    // the debezium storage database.
-    private Connection systemConnection;
 
     // For insert batch the database connection has to be the same.
     // Create a map of database name to ClickHouseConnection.
@@ -66,8 +62,6 @@ public class ClickHouseBatchWriter {
         }
 
         this.dbCredentials = parseDBConfiguration();
-        this.systemConnection = createConnection(BaseDbWriter.SYSTEM_DB);
-
 
         try {
             this.databaseOverrideMap = Utils.parseSourceToDestinationDatabaseMap(this.config.
@@ -75,14 +69,6 @@ public class ClickHouseBatchWriter {
         } catch (Exception e) {
             log.error("Error parsing database override map" + e);
         }
-    }
-
-    private Connection createConnection(String database) {
-        String jdbcUrl = BaseDbWriter.getConnectionString(this.dbCredentials.getHostName(),
-                this.dbCredentials.getPort(), "system");
-
-        return BaseDbWriter.createConnection(jdbcUrl, "Sink Connector Lightweight", this.dbCredentials.getUserName(),
-                this.dbCredentials.getPassword(), database,config);
     }
 
     // Function to check if we have already stored a ClickHouseConnection
@@ -98,7 +84,9 @@ public class ClickHouseBatchWriter {
         Connection conn = BaseDbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME,
                 this.dbCredentials.getUserName(), this.dbCredentials.getPassword(), databaseName, config);
 
-        this.databaseToConnectionMap.put(databaseName, conn);
+        if (conn != null) {
+            this.databaseToConnectionMap.put(databaseName, conn);
+        }
         return conn;
     }
 
@@ -113,65 +101,24 @@ public class ClickHouseBatchWriter {
         return dbCredentials;
     }
 
-    /**
-     * Function to persist records in a single thread.
-     * @param records
-     */
-    public void persistRecords(List<ClickHouseStruct> records) {
-
-
-        log.info("****** Thread: " + Thread.currentThread().getName() + " Batch Size: " + records.size() + " ******");
-        // Group records by topic name.
-        // Create a new map of topic name to list of records.
-        try {
-            Map<String, List<ClickHouseStruct>> topicToRecordsMap = new ConcurrentHashMap<>();
-            records.forEach(record -> {
-                String topicName = record.getTopic();
-                // If the topic name is not present, create a new list and add the record.
-                if (topicToRecordsMap.containsKey(topicName) == false) {
-                    List<ClickHouseStruct> recordsList = new ArrayList<>();
-                    recordsList.add(record);
-                    topicToRecordsMap.put(topicName, recordsList);
-                } else {
-                    // If the topic name is present, add the record to the list.
-                    List<ClickHouseStruct> recordsList = topicToRecordsMap.get(topicName);
-                    recordsList.add(record);
-                    topicToRecordsMap.put(topicName, recordsList);
-                }
-            });
-            boolean result = true;
-            // For each topic, process the records.
-            // topic name syntax is server.database.table
-            for (Map.Entry<String, List<ClickHouseStruct>> entry : topicToRecordsMap.entrySet()) {
-                result = processRecordsByTopic(entry.getKey(), entry.getValue());
-                if (result == false) {
-                    log.error("Error processing records for topic: " + entry.getKey());
-                    break;
-                }
+    /** Write synchronously. The Debezium consumer acknowledges the entire batch after all writes and DDL succeed. */
+    public void persistRecords(List<ClickHouseStruct> records) throws InterruptedException {
+        Map<String, List<ClickHouseStruct>> byTopic = new LinkedHashMap<>();
+        for (ClickHouseStruct record : records) {
+            byTopic.computeIfAbsent(record.getTopic(), ignored -> new ArrayList<>()).add(record);
+        }
+        for (Map.Entry<String, List<ClickHouseStruct>> entry : byTopic.entrySet()) {
+            boolean success;
+            try {
+                success = processRecordsByTopic(entry.getKey(), entry.getValue());
+            } catch (InterruptedException interrupted) {
+                throw interrupted;
+            } catch (Exception failure) {
+                throw new ConnectException("ClickHouse write failed for topic " + entry.getKey(), failure);
             }
-
-            // acknowledge the records.
-            if (result) {
-                log.info("****** Acknowledging records ******");
-                records.forEach(record -> {
-                    try {
-                        record.getCommitter().markProcessed(record.getSourceRecord());
-                    } catch (InterruptedException e) {
-                        //throw new RuntimeException(e);
-                        log.error("Error marking records as processed"+ e);
-                    }
-
-                    if(record.isLastRecordInBatch()) {
-                        try {
-                            record.getCommitter().markBatchFinished();
-                        } catch (InterruptedException e) {
-                            throw new RuntimeException(e);
-                        }
-                    }
-                });
+            if (!success) {
+                throw new ConnectException("ClickHouse write failed for topic " + entry.getKey());
             }
-        } catch(Exception e) {
-            log.error("Error persisting records to ClickHouse" + e);
         }
     }
 
@@ -239,7 +186,7 @@ public class ClickHouseBatchWriter {
      * @param topicName
      * @param records
      */
-    private boolean processRecordsByTopic(String topicName, List<ClickHouseStruct> records) throws Exception {
+    boolean processRecordsByTopic(String topicName, List<ClickHouseStruct> records) throws Exception {
 
         boolean result = false;
         //The user parameter will override the topic mapping to table.
@@ -254,38 +201,38 @@ public class ClickHouseBatchWriter {
             databaseName = this.databaseOverrideMap.get(firstRecord.getDatabase());
 
         Connection databaseConn = getClickHouseConnection(databaseName);
+        if (databaseConn == null) {
+            return false;
+        }
 
         DbWriter writer = getDbWriterForTable(topicName, tableName, databaseName, firstRecord, databaseConn);
-        PreparedStatementExecutor preparedStatementExecutor = new
-                PreparedStatementExecutor(writer.getReplacingMergeTreeDeleteColumn(),
-                writer.getSignColumn(), writer.getVersionColumn(),
-                writer.getDatabaseName(), getServerTimeZone(this.config));
-
-
-        if(writer == null || writer.wasTableMetaDataRetrieved() == false) {
-            log.error(String.format("*** TABLE METADATA not retrieved for Database(%s), table(%s) retrying",
-                    writer.getDatabaseName(), writer.getTableName()));
-            if(writer == null) {
-                writer = getDbWriterForTable(topicName, tableName, databaseName, firstRecord, databaseConn);
-            }
-            if(writer.wasTableMetaDataRetrieved() == false)
-                writer.updateColumnNameToDataTypeMap();
-
-            if(writer == null || writer.wasTableMetaDataRetrieved() == false ) {
-                log.error(String.format("*** TABLE METADATA not retrieved for Database(%s), table(%s), " +
-                        "retrying on next attempt", writer.getDatabaseName(), writer.getTableName()));
+        if (writer == null) {
+            log.error("No writer for {}.{}", databaseName, tableName);
+            return false;
+        }
+        if (!writer.wasTableMetaDataRetrieved()) {
+            writer.updateColumnNameToDataTypeMap();
+            if (!writer.wasTableMetaDataRetrieved()) {
+                log.error("Missing metadata for {}.{}", databaseName, tableName);
                 return false;
             }
         }
+        PreparedStatementExecutor preparedStatementExecutor = new PreparedStatementExecutor(
+                writer.getReplacingMergeTreeDeleteColumn(), writer.getSignColumn(), writer.getVersionColumn(),
+                writer.getDatabaseName(), getServerTimeZone(this.config));
+
         // Step 1: The Batch Insert with preparedStatement in JDBC
         // works by forming the Query and then adding records to the Batch.
         // This step creates a Map of Query -> Records(List of ClickHouseStruct)
-        Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>> queryToRecordsMap = new HashMap<>();
+        Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>> queryToRecordsMap = new LinkedHashMap<>();
         Map<TopicPartition, Long> partitionToOffsetMap = new HashMap<>();
         result = new GroupInsertQueryWithBatchRecords().groupQueryWithRecords(records, queryToRecordsMap,
                 partitionToOffsetMap, this.config,tableName, writer.getDatabaseName(), writer.getConnection(),
                 writer.getColumnNameToDataTypeMap());
 
+        if (!result) {
+            return false;
+        }
         BlockMetaData bmd = new BlockMetaData();
         long maxBufferSize = this.config.getLong(ClickHouseSinkConnectorConfigVariables.BUFFER_MAX_RECORDS.toString());
 
@@ -294,9 +241,8 @@ public class ClickHouseBatchWriter {
         // The batch is then executed and the records are flushed to ClickHouse.
         result = flushRecordsToClickHouse(topicName, writer, queryToRecordsMap, bmd, maxBufferSize, preparedStatementExecutor);
 
-        if(result) {
-            // Remove the entry.
-            queryToRecordsMap.remove(topicName);
+        if (!result) {
+            return false;
         }
 
         if (this.config.getBoolean(ClickHouseSinkConnectorConfigVariables.ENABLE_KAFKA_OFFSET.toString())) {
@@ -305,11 +251,7 @@ public class ClickHouseBatchWriter {
                     dbCredentials.getPort(), dbCredentials.getDatabase(),
                     "topic_offset_metadata", dbCredentials.getUserName(), dbCredentials.getPassword(),
                     this.config, databaseConn);
-            try {
-                dbKafkaOffsetWriter.insertTopicOffsetMetadata(partitionToOffsetMap);
-            } catch (SQLException e) {
-                log.error("Error persisting offsets to CH", e);
-            }
+            dbKafkaOffsetWriter.insertTopicOffsetMetadata(partitionToOffsetMap);
         }
 
         return result;

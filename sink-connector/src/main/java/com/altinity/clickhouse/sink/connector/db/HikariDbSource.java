@@ -12,15 +12,12 @@ import org.apache.logging.log4j.Logger;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Map;
 
 // Singleton class(one per database)
 public class HikariDbSource {
-    private static Map<String, HikariDataSource> instance = new HashMap<>();
-
-    private static Map<String, Connection> connectionPool = new HashMap<>();
-    //private static HikariDbSource instance;
+    private static final Map<String, HikariDataSource> instance = new ConcurrentHashMap<>();
 
     private static final Logger log = LogManager.getLogger(HikariDbSource.class);
     //private HikariDataSource dataSource;
@@ -40,32 +37,21 @@ public class HikariDbSource {
             conn = null;
         }
         log.warn("Connection is null or closed, reconnect");
-        HikariDataSource dbSource = instance.get(databaseName);
+        HikariDataSource dbSource = databaseName == null ? null : instance.get(databaseName);
         HikariDbSource.printConnectionInfo();
+        if (dbSource == null) {
+            throw new SQLException("No connection pool configured for database " + databaseName);
+        }
         conn = dbSource.getConnection();
-        int retry_count = 0;
-        while(conn == null || conn.isClosed()) {
-            try {
-                conn = dbSource.getConnection();
-                retry_count++;
-                long sleepTime = 1000L * retry_count;
-                Thread.sleep(sleepTime);
-            } catch(Exception e) {
-                log.error("Error connecting to ClickHouse " + e + " Retry Count: " + retry_count);
-            }
+        if (conn == null || conn.isClosed()) {
+            throw new SQLException("No open connection for database " + databaseName);
         }
         return conn;
     }
 
     public static HikariDataSource getInstance(SinkConnectorDataSource dataSource, String databaseName,
                                                ClickHouseSinkConnectorConfig config) {
-        if(instance.containsKey(databaseName)) {
-            return instance.get(databaseName);
-        } else {
-            HikariDataSource hikariDataSource = createConnectionPool(dataSource, databaseName, config);
-            instance.put(databaseName, hikariDataSource);
-        }
-        return instance.get(databaseName);
+        return instance.computeIfAbsent(databaseName, name -> createConnectionPool(dataSource, name, config));
     }
 
     public static HikariDataSource getInstance(String databaseName) {
@@ -119,9 +105,10 @@ public class HikariDbSource {
     }
 
     public static void closeDatabaseConnection(String databaseName) {
-        if(instance.containsKey(databaseName)) {
+        HikariDataSource pool = instance.remove(databaseName);
+        if (pool != null) {
             try {
-                instance.get(databaseName).close();
+                pool.close();
             } catch (Exception e) {
                 e.printStackTrace();
                 log.error("Error closing database connection pool", e);

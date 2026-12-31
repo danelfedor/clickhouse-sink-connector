@@ -28,7 +28,9 @@ public class ClickHouseDataTypeMapperTest {
         Assert.assertTrue(chDataType.name().equalsIgnoreCase("String"));
 
         chDataType = ClickHouseDataTypeMapper.getClickHouseDataType(Schema.INT32_SCHEMA.type(), Time.SCHEMA_NAME);
-        Assert.assertTrue(chDataType.name().equalsIgnoreCase("String"));
+        Assert.assertEquals(ClickHouseDataType.Time, chDataType);
+        Assert.assertEquals(ClickHouseDataType.Time64, ClickHouseDataTypeMapper.getClickHouseDataType(
+                Schema.Type.INT64, io.debezium.time.MicroTime.SCHEMA_NAME));
 
         chDataType = ClickHouseDataTypeMapper.getClickHouseDataType(Schema.INT32_SCHEMA.type(), Date.SCHEMA_NAME);
         Assert.assertTrue(chDataType.name().equalsIgnoreCase("Date32"));

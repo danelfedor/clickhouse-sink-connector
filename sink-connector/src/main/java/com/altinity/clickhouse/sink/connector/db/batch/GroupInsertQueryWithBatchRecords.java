@@ -41,18 +41,29 @@ public class GroupInsertQueryWithBatchRecords {
                                          Map<String, String> columnNameToDataTypeMap) {
         boolean result = false;
 
-        // Co4 = {ClickHouseStruct@9220} de block to create a Map of Query -> list of records
-        // so that all records belonging to the same  query
-        // can be inserted as a batch.
-        Iterator iterator = records.iterator();
-        while (iterator.hasNext()) {
-            ClickHouseStruct record = (ClickHouseStruct) iterator.next();
-            if(record != null && record.getKafkaPartition() != null && record.getTopic() != null ) {
+        boolean enableSchemaEvolution = config.getBoolean(ClickHouseSinkConnectorConfigVariables.ENABLE_SCHEMA_EVOLUTION.toString());
+        // QueryFormatter uses the destination columns for the entire topic batch when schema evolution is off.
+        List<ClickHouseStruct> insertGroup = null;
+        for (ClickHouseStruct record : records) {
+            if (record == null || record.getCdcOperation() == null) {
+                return false;
+            }
+            if(record.getKafkaPartition() != null && record.getTopic() != null ) {
                 updatePartitionOffsetMap(partitionToOffsetMap, record.getKafkaPartition(), record.getTopic(), record.getKafkaOffset());
             }
-            boolean enableSchemaEvolution = config.getBoolean(ClickHouseSinkConnectorConfigVariables.ENABLE_SCHEMA_EVOLUTION.toString());
-
-            if(CdcRecordState.CDC_RECORD_STATE_BEFORE == getCdcSectionBasedOnOperation(record.getCdcOperation())) {
+            if (record.getCdcOperation() == ClickHouseConverter.CDC_OPERATION.TRUNCATE) {
+                // Only writes after the last TRUNCATE can survive in this topic's table.
+                queryToRecordsMap.clear();
+                insertGroup = null;
+                result = updateQueryToRecordsMap(record, null, queryToRecordsMap, tableName, config, columnNameToDataTypeMap);
+            } else if (insertGroup != null) {
+                if (record.getCdcOperation() == ClickHouseConverter.CDC_OPERATION.DELETE
+                        ? record.getBeforeModifiedFields() == null : record.getAfterModifiedFields() == null) {
+                    return false;
+                }
+                insertGroup.add(record);
+                continue;
+            } else if(CdcRecordState.CDC_RECORD_STATE_BEFORE == getCdcSectionBasedOnOperation(record.getCdcOperation())) {
                 result = updateQueryToRecordsMap(record, record.getBeforeModifiedFields(), queryToRecordsMap, tableName, config, columnNameToDataTypeMap);
             } else if(CdcRecordState.CDC_RECORD_STATE_AFTER == getCdcSectionBasedOnOperation(record.getCdcOperation())) {
                 if(enableSchemaEvolution) {
@@ -70,13 +81,24 @@ public class GroupInsertQueryWithBatchRecords {
                 // UPDATE处理: 保持单条记录, 在PreparedStatementExecutor中统一处理BEFORE+AFTER,
                 // 确保BEFORE(DELETE)和AFTER(INSERT)在同一批次中按正确顺序执行,
                 // 避免HashMap无序迭代导致DELETE在INSERT之后执行造成数据丢失
-                if(record.getAfterModifiedFields() != null) {
-                    result = updateQueryToRecordsMap(record, record.getAfterModifiedFields(), queryToRecordsMap, tableName, config, columnNameToDataTypeMap);
+                if (record.getAfterModifiedFields() == null) {
+                    return false;
                 }
+                result = updateQueryToRecordsMap(record, record.getAfterModifiedFields(), queryToRecordsMap, tableName, config, columnNameToDataTypeMap);
             } else {
-                log.error("************ RECORD DROPPED: INVALID CDC RECORD STATE *****************" + record.getSourceRecord());
+                return false;
             }
-
+            if (!result) {
+                return false;
+            }
+            if (!enableSchemaEvolution && record.getCdcOperation() != ClickHouseConverter.CDC_OPERATION.TRUNCATE) {
+                for (var group : queryToRecordsMap.values()) {
+                    if (!group.isEmpty() && group.get(group.size() - 1) == record) {
+                        insertGroup = group;
+                        break;
+                    }
+                }
+            }
         }
         return result;
     }
@@ -112,15 +134,14 @@ public class GroupInsertQueryWithBatchRecords {
                         config.getBoolean(ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA.toString()),
                         config.getString(ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA_COLUMN.toString()), record.getDatabase() );
 
-        String insertQueryTemplate = response.getKey();
-        if(response.getKey() == null || response.getValue() == null) {
+        if(response == null || response.getKey() == null || response.getValue() == null) {
             log.error("********* QUERY or COLUMN TO INDEX MAP EMPTY");
             return false;
             //  this.columnNametoIndexMap = response.right;
         }
 
         MutablePair<String, Map<String, Integer>> mp = new MutablePair<>();
-        mp.setLeft(insertQueryTemplate);
+        mp.setLeft(response.getKey());
         mp.setRight(response.getValue());
 
         if (!queryToRecordsMap.containsKey(mp)) {

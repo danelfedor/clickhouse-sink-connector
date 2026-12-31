@@ -30,6 +30,8 @@ public class UtilsTest {
         String tableName = Utils.getTableNameFromTopic(topicName);
 
         Assert.assertEquals(tableName, "employees");
+        Assert.assertEquals("items", Utils.getTableNameFromTopic("ITEMS"));
+        Assert.assertEquals("items", Utils.getTableNameFromTopic("sales.Items"));
     }
 
     @Test

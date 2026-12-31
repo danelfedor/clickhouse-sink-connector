@@ -74,8 +74,13 @@ public class DataTypeConverter {
 
         ClickHouseDataType chDataType = ClickHouseDataTypeMapper.getClickHouseDataType(schemaBuilder.schema().type(), schemaBuilder.schema().name());
 
-        if (schemaBuilder.schema().name() != null && schemaBuilder.schema().name().equalsIgnoreCase(io.debezium.time.Time.SCHEMA_NAME)) {
-            return "Time";
+        if (dataType.jdbcType() == Types.TIME) {
+            return precision == 0 ? "Time" : "Time64(" + precision + ")";
+        }
+
+        // DateTime64 takes a precision and an optional timezone, never a numeric scale.
+        if (chDataType == ClickHouseDataType.DateTime64) {
+            return "DateTime64(" + precision + ")";
         }
 
         if (precision > 0) {

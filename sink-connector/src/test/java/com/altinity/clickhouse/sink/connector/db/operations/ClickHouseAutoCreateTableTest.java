@@ -14,8 +14,6 @@ import org.junit.Assert;
 import org.junit.jupiter.api.*;
 import org.testcontainers.containers.ClickHouseContainer;
 import org.testcontainers.containers.wait.strategy.HttpWaitStrategy;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -23,49 +21,19 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
 
-@Testcontainers
-
 public class ClickHouseAutoCreateTableTest {
 
-    static Map<String, String> columnToDataTypesMap;
+    private final Map<String, String> columnToDataTypesMap = getExpectedColumnToDataTypesMap();
 
-    static Connection conn;
-
-    @Container
-    private ClickHouseContainer clickHouseContainer = new ClickHouseContainer("clickhouse/clickhouse-server:24.8.8")
-            .withInitScript("./init_clickhouse.sql").waitingFor(new HttpWaitStrategy().forPort(8123));
-
-    @AfterAll
-    public static void tearDown() throws SQLException {
-        HikariDbSource.close();
-    }
-    @BeforeAll
-    static void initialize() {
-
-        columnToDataTypesMap =  getExpectedColumnToDataTypesMap();
-
-//        this.columnToDataTypesMap.put("customer_id", "Int32");
-//        this.columnToDataTypesMap.put("address", "String");
-//        this.columnToDataTypesMap.put("first_name", "String");
-//        this.columnToDataTypesMap.put("amount", "Int32");
-
-        String hostName = "localhost";
-        Integer port = 8123;
-        String database = "test";
-        String userName = "root";
-        String password = "root";
-        String tableName = "auto_create_table";
-
-        ClickHouseSinkConnectorConfig config= new ClickHouseSinkConnectorConfig(new HashMap<>());
-
-
-        String jdbcUrl = BaseDbWriter.getConnectionString(hostName, port, database);
-        Connection conn = DbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, userName, password,
-                BaseDbWriter.SYSTEM_DB, config);
-        DbWriter writer = new DbWriter(hostName, port, database, tableName, userName, password, config, null, conn);
-
-        conn = writer.getConnection();
-
+    @Test
+    void optionalColumnsAndMetadataNames() {
+        Field[] fields = {new Field("id", 0, Schema.INT32_SCHEMA),
+                new Field("is_deleted", 1, Schema.OPTIONAL_STRING_SCHEMA)};
+        String sql = new ClickHouseAutoCreateTable().createTableSyntax(new ArrayList<>(java.util.List.of("id")), "items", "sales",
+                fields, Map.of("id", "Int32", "is_deleted", "String"), true, false, null);
+        Assert.assertEquals("CREATE TABLE IF NOT EXISTS sales.`items`(`id` Int32,`is_deleted` Nullable(String)," +
+                "`_version` UInt64,`__is_deleted` UInt8) Engine=ReplacingMergeTree(_version,__is_deleted) " +
+                "PRIMARY KEY(id) ORDER BY(id) SETTINGS storage_policy = 'policy_1', allow_nullable_key = 1", sql);
     }
 
     protected Field[] createFields() {
@@ -133,8 +101,7 @@ public class ClickHouseAutoCreateTableTest {
         String query = act.createTableSyntax(primaryKeys, "auto_create_table", "employees",
                 createFields(), this.columnToDataTypesMap, false, false, null);
         System.out.println("QUERY" + query);
-        Assert.assertTrue(query.equalsIgnoreCase("CREATE TABLE employees.`auto_create_table`(`customerName` String NOT NULL,`occupation` String NOT NULL,`quantity` Int32 NOT NULL,`amount_1` Float32 NOT NULL,`amount` Float64 NOT NULL,`employed` Bool NOT NULL,`blob_storage` String NOT NULL,`blob_storage_scale` Decimal NOT NULL,`json_output` JSON,`max_amount` Float64 NOT NULL,`_sign` Int8,`_version` UInt64) ENGINE = ReplacingMergeTree(_version) PRIMARY KEY(customerName) ORDER BY(customerName)"));
-        //Assert.assertTrue(query.equalsIgnoreCase("CREATE TABLE auto_create_table(`customerName` String NOT NULL,`occupation` String NOT NULL,`quantity` Int32 NOT NULL,`amount_1` Float32 NOT NULL,`amount` Float64 NOT NULL,`employed` Bool NOT NULL,`blob_storage` String NOT NULL,`blob_storage_scale` Decimal NOT NULL,`json_output` JSON,`max_amount` Float64 NOT NULL,`_sign` Int8,`_version` UInt64) ENGINE = ReplacingMergeTree(_version) PRIMARY KEY(customerName) ORDER BY (customerName)"));
+        Assert.assertTrue(query.equalsIgnoreCase("CREATE TABLE IF NOT EXISTS employees.`auto_create_table`(`customerName` String,`occupation` String,`quantity` Int32,`amount_1` Float32,`amount` Float64,`employed` Bool,`blob_storage` String,`blob_storage_scale` Decimal,`json_output` JSON,`max_amount` Float64,`_sign` Int8,`_version` UInt64) ENGINE = ReplacingMergeTree(_version) PRIMARY KEY(customerName) ORDER BY(customerName) SETTINGS storage_policy = 'policy_1', allow_nullable_key = 1"));
     }
 
     @Test
@@ -145,7 +112,7 @@ public class ClickHouseAutoCreateTableTest {
         String query = act.createTableSyntax(null, "auto_create_table", "employees", createFields(),
                 this.columnToDataTypesMap, false, false, null);
 
-        String expectedQuery = "CREATE TABLE employees.`auto_create_table`(`customerName` String NOT NULL,`occupation` String NOT NULL,`quantity` Int32 NOT NULL,`amount_1` Float32 NOT NULL,`amount` Float64 NOT NULL,`employed` Bool NOT NULL,`blob_storage` String NOT NULL,`blob_storage_scale` Decimal NOT NULL,`json_output` JSON,`max_amount` Float64 NOT NULL,`_sign` Int8,`_version` UInt64) ENGINE = ReplacingMergeTree(_version) ORDER BY tuple()";
+        String expectedQuery = "CREATE TABLE IF NOT EXISTS employees.`auto_create_table`(`customerName` String,`occupation` String,`quantity` Int32,`amount_1` Float32,`amount` Float64,`employed` Bool,`blob_storage` String,`blob_storage_scale` Decimal,`json_output` JSON,`max_amount` Float64) Engine=MergeTree ORDER BY tuple() SETTINGS storage_policy = 'policy_1', allow_nullable_key = 1";
         Assert.assertTrue(query.equalsIgnoreCase(expectedQuery));
     }
     @Test
@@ -159,42 +126,9 @@ public class ClickHouseAutoCreateTableTest {
         String query = act.createTableSyntax(primaryKeys, "auto_create_table", "customers", createFields(),
                 this.columnToDataTypesMap, false, false, null);
 
-        String expectedQuery = "CREATE TABLE customers.`auto_create_table`(`customerName` String NOT NULL,`occupation` String NOT NULL,`quantity` Int32 NOT NULL,`amount_1` Float32 NOT NULL,`amount` Float64 NOT NULL,`employed` Bool NOT NULL,`blob_storage` String NOT NULL,`blob_storage_scale` Decimal NOT NULL,`json_output` JSON,`max_amount` Float64 NOT NULL,`_sign` Int8,`_version` UInt64) ENGINE = ReplacingMergeTree(_version) ORDER BY tuple()";
+        String expectedQuery = "CREATE TABLE IF NOT EXISTS customers.`auto_create_table`(`customerName` String,`occupation` String,`quantity` Int32,`amount_1` Float32,`amount` Float64,`employed` Bool,`blob_storage` String,`blob_storage_scale` Decimal,`json_output` JSON,`max_amount` Float64) Engine=MergeTree ORDER BY tuple() SETTINGS storage_policy = 'policy_1', allow_nullable_key = 1";
         Assert.assertTrue(query.equalsIgnoreCase(expectedQuery));
         System.out.println(query);
-    }
-
-    @Test
-    @Tag("IntegrationTest")
-    @Disabled
-    public void testCreateNewTable() {
-        String dbHostName = clickHouseContainer.getHost();
-        Integer port = clickHouseContainer.getFirstMappedPort();
-        String database = "test";
-        String userName = clickHouseContainer.getUsername();
-        String password = clickHouseContainer.getPassword();
-        String tableName = "employees";
-
-
-        String jdbcUrl = BaseDbWriter.getConnectionString(dbHostName, port, database);
-        Connection conn = DbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, userName, password,
-                BaseDbWriter.SYSTEM_DB, new ClickHouseSinkConnectorConfig(new HashMap<>()));
-
-
-
-        DbWriter writer = new DbWriter(dbHostName, port, database, tableName, userName, password,
-                new ClickHouseSinkConnectorConfig(new HashMap<>()), null, conn);
-
-        ClickHouseAutoCreateTable act = new ClickHouseAutoCreateTable();
-        ArrayList<String> primaryKeys = new ArrayList<>();
-        primaryKeys.add("customerName");
-
-        try {
-            act.createNewTable(primaryKeys, "auto_create_table", "default", this.createFields(), writer.getConnection(),
-                    false, false, null);
-        } catch(SQLException se) {
-            Assert.assertTrue(false);
-        }
     }
 
     @Test
@@ -220,4 +154,42 @@ public class ClickHouseAutoCreateTableTest {
         Assert.assertFalse(act.isPrimaryKeyColumnPresent(primaryKeys2, columnToDataTypesMap));
     }
 
+    @Test
+    @Tag("IntegrationTest")
+    @Disabled
+    public void testCreateNewTable() {
+        try (ClickHouseContainer clickHouseContainer = new ClickHouseContainer("clickhouse/clickhouse-server:24.8.8")
+                .withInitScript("./init_clickhouse.sql").waitingFor(new HttpWaitStrategy().forPort(8123))) {
+            clickHouseContainer.start();
+            String dbHostName = clickHouseContainer.getHost();
+            Integer port = clickHouseContainer.getFirstMappedPort();
+            String database = "test";
+            String userName = clickHouseContainer.getUsername();
+            String password = clickHouseContainer.getPassword();
+            String tableName = "employees";
+
+
+            String jdbcUrl = BaseDbWriter.getConnectionString(dbHostName, port, database);
+            Connection conn = DbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, userName, password,
+                    BaseDbWriter.SYSTEM_DB, new ClickHouseSinkConnectorConfig(new HashMap<>()));
+
+
+
+            DbWriter writer = new DbWriter(dbHostName, port, database, tableName, userName, password,
+                    new ClickHouseSinkConnectorConfig(new HashMap<>()), null, conn);
+
+            ClickHouseAutoCreateTable act = new ClickHouseAutoCreateTable();
+            ArrayList<String> primaryKeys = new ArrayList<>();
+            primaryKeys.add("customerName");
+
+            try {
+                act.createNewTable(primaryKeys, "auto_create_table", "default", this.createFields(), writer.getConnection(),
+                        false, false, null);
+            } catch(SQLException se) {
+                Assert.assertTrue(false);
+            }
+        } finally {
+            HikariDbSource.close();
+        }
+    }
 }

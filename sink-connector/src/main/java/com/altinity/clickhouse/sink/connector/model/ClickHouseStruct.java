@@ -188,7 +188,7 @@ public class ClickHouseStruct {
             for (Field f : schemaFields) {
                 // Identify the list of columns that were modified.
                 // Schema.fields() will give the list of columns in the schema.
-                if (s.get(f) != null) {
+                if (s.getWithoutDefault(f.name()) != null) {
                     this.beforeModifiedFields.add(f);
                 }
             }
@@ -204,7 +204,7 @@ public class ClickHouseStruct {
             for (Field f : schemaFields) {
                 // Identify the list of columns that were modified.
                 // Schema.fields() will give the list of columns in the schema.
-                if (s.get(f) != null) {
+                if (s.getWithoutDefault(f.name()) != null) {
                     this.afterModifiedFields.add(f);
                 }
             }
@@ -218,11 +218,11 @@ public class ClickHouseStruct {
      */
     public void setAdditionalMetaData(Map<String, Object> convertedValue) {
 
-        if (convertedValue == null || false == convertedValue.containsKey(SOURCE)) {
+        if (convertedValue == null || !(convertedValue.get(SOURCE) instanceof Struct)) {
             return;
         }
-        Struct source = (Struct) convertedValue.get(SOURCE);
 
+        Struct source = (Struct) convertedValue.get(SOURCE);
         List<Field> fields = source.schema().fields();
         HashSet<String> fieldNames = new HashSet<String>();
         for(Field f: fields) {
@@ -252,12 +252,16 @@ public class ClickHouseStruct {
                 this.setRow((Integer) source.get(ROW));
             }
             if (fieldNames.contains(SERVER_THREAD) && source.get(SERVER_THREAD) != null && source.get(SERVER_THREAD) instanceof Integer) {
-                this.setThread((Integer) convertedValue.get(SERVER_THREAD));
+                this.setThread((Integer) source.get(SERVER_THREAD));
             }
             if(fieldNames.contains(GTID) && source.get(GTID) != null && source.get(GTID) instanceof String) {
                 String[] gtidArray = ((String) source.get(GTID)).split(":");
                 if(gtidArray.length == 2) {
-                    this.setGtid(Long.parseLong(gtidArray[1]));
+                    try {
+                        this.setGtid(Long.parseLong(gtidArray[1]));
+                    } catch (NumberFormatException e) {
+                        log.warn("Ignoring non-numeric GTID sequence");
+                    }
                 }
             }
             if(fieldNames.contains(LSN) && source.get(LSN) != null && source.get(LSN) instanceof Long) {

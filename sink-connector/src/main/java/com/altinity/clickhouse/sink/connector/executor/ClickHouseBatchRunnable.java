@@ -23,6 +23,7 @@ import java.sql.SQLException;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -38,10 +39,6 @@ public class ClickHouseBatchRunnable implements Runnable {
     private final LinkedBlockingQueue<List<ClickHouseStruct>> records;
 
     private final ClickHouseSinkConnectorConfig config;
-
-    // Connection that will be used to create
-    // the debezium storage database.
-    private Connection systemConnection;
 
     // For insert batch the database connection has to be the same.
     // Create a map of database name to ClickHouseConnection.
@@ -83,23 +80,12 @@ public class ClickHouseBatchRunnable implements Runnable {
 
         this.dbCredentials = parseDBConfiguration();
 
-        this.systemConnection = createConnection(BaseDbWriter.SYSTEM_DB);
-
-
         try {
             this.databaseOverrideMap = Utils.parseSourceToDestinationDatabaseMap(this.config.
                     getString(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_DATABASE_OVERRIDE_MAP.toString()));
         } catch (Exception e) {
             log.error("Error parsing database override map" + e);
         }
-    }
-
-    private Connection createConnection(String databaseName) {
-        String jdbcUrl = BaseDbWriter.getConnectionString(this.dbCredentials.getHostName(),
-                this.dbCredentials.getPort(), "system");
-
-        return BaseDbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, this.dbCredentials.getUserName(),
-                this.dbCredentials.getPassword(), databaseName, config);
     }
 
     // Function to check if we have already stored a ClickHouseConnection
@@ -112,23 +98,11 @@ public class ClickHouseBatchRunnable implements Runnable {
         // Create database if it doesnt exist.
         String systemJdbcUrl = BaseDbWriter.getConnectionString(this.dbCredentials.getHostName(),
                 this.dbCredentials.getPort(), "system");
-        Connection systemConn = BaseDbWriter.createConnection(systemJdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME,
-                this.dbCredentials.getUserName(), this.dbCredentials.getPassword(), "system", config);
-        try {
-
-
-            DBMetadata metadata = new DBMetadata();
-            metadata.executeDDLQuery(systemConn, "CREATE DATABASE IF NOT EXISTS " + databaseName);
-        } catch(Exception e) {
-            log.error("Error creating database " + e);
-        }
-        finally {
-            try {
-            systemConn.close();
-            } catch (SQLException e) {
-                log.error("Error closing connection when creating database" + e);
-            }
-
+        try (Connection systemConn = BaseDbWriter.createConnection(systemJdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME,
+                dbCredentials.getUserName(), dbCredentials.getPassword(), BaseDbWriter.SYSTEM_DB, config)) {
+            new DBMetadata().executeDDLQuery(systemConn, "CREATE DATABASE IF NOT EXISTS " + databaseName);
+        } catch (SQLException e) {
+            log.error("Error creating database {}", databaseName, e);
         }
 
         String jdbcUrl = BaseDbWriter.getConnectionString(this.dbCredentials.getHostName(),
@@ -137,7 +111,9 @@ public class ClickHouseBatchRunnable implements Runnable {
         Connection conn = BaseDbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME,
                 this.dbCredentials.getUserName(), this.dbCredentials.getPassword(), databaseName, config);
 
-        this.databaseToConnectionMap.put(databaseName, conn);
+        if (conn != null) {
+            this.databaseToConnectionMap.put(databaseName, conn);
+        }
         return conn;
     }
 
@@ -324,38 +300,38 @@ public class ClickHouseBatchRunnable implements Runnable {
 
 
         Connection databaseConn = getClickHouseConnection(databaseName);
+        if (databaseConn == null) {
+            return false;
+        }
 
         DbWriter writer = getDbWriterForTable(topicName, tableName, databaseName, firstRecord, databaseConn);
-        PreparedStatementExecutor preparedStatementExecutor = new
-                PreparedStatementExecutor(writer.getReplacingMergeTreeDeleteColumn(),
-                writer.getSignColumn(), writer.getVersionColumn(),
-                writer.getDatabaseName(), getServerTimeZone(this.config));
-
-
-        if(writer == null || writer.wasTableMetaDataRetrieved() == false) {
-            log.error(String.format("*** TABLE METADATA not retrieved for Database(%s), table(%s) retrying",
-                    writer.getDatabaseName(), writer.getTableName()));
-            if(writer == null) {
-                writer = getDbWriterForTable(topicName, tableName, databaseName, firstRecord, databaseConn);
-            }
-            if(writer.wasTableMetaDataRetrieved() == false)
-                writer.updateColumnNameToDataTypeMap();
-
-            if(writer == null || writer.wasTableMetaDataRetrieved() == false ) {
-                log.error(String.format("*** TABLE METADATA not retrieved for Database(%s), table(%s), " +
-                        "retrying on next attempt", writer.getDatabaseName(), writer.getTableName()));
+        if (writer == null) {
+            log.error("No writer for {}.{}", databaseName, tableName);
+            return false;
+        }
+        if (!writer.wasTableMetaDataRetrieved()) {
+            writer.updateColumnNameToDataTypeMap();
+            if (!writer.wasTableMetaDataRetrieved()) {
+                log.error("Missing metadata for {}.{}", databaseName, tableName);
                 return false;
             }
         }
+        PreparedStatementExecutor preparedStatementExecutor = new PreparedStatementExecutor(
+                writer.getReplacingMergeTreeDeleteColumn(), writer.getSignColumn(), writer.getVersionColumn(),
+                writer.getDatabaseName(), getServerTimeZone(this.config));
+
         // Step 1: The Batch Insert with preparedStatement in JDBC
         // works by forming the Query and then adding records to the Batch.
         // This step creates a Map of Query -> Records(List of ClickHouseStruct)
-        Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>> queryToRecordsMap = new HashMap<>();
+        Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>> queryToRecordsMap = new LinkedHashMap<>();
         Map<TopicPartition, Long> partitionToOffsetMap = new HashMap<>();
         result = new GroupInsertQueryWithBatchRecords().groupQueryWithRecords(records, queryToRecordsMap,
                 partitionToOffsetMap, this.config,tableName, writer.getDatabaseName(), writer.getConnection(),
                 writer.getColumnNameToDataTypeMap());
 
+        if (!result) {
+            return false;
+        }
         BlockMetaData bmd = new BlockMetaData();
         long maxBufferSize = this.config.getLong(ClickHouseSinkConnectorConfigVariables.BUFFER_MAX_RECORDS.toString());
 
@@ -364,9 +340,8 @@ public class ClickHouseBatchRunnable implements Runnable {
         // The batch is then executed and the records are flushed to ClickHouse.
         result = flushRecordsToClickHouse(topicName, writer, queryToRecordsMap, bmd, maxBufferSize, preparedStatementExecutor);
 
-        if(result) {
-            // Remove the entry.
-            queryToRecordsMap.remove(topicName);
+        if (!result) {
+            return false;
         }
 
         if (this.config.getBoolean(ClickHouseSinkConnectorConfigVariables.ENABLE_KAFKA_OFFSET.toString())) {

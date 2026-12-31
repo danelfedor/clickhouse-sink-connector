@@ -18,7 +18,8 @@ public class DBMetadata {
     static int MAX_RETRIES = 2;
 
     public static void setMaxRetries(int maxRetries) {
-        MAX_RETRIES = maxRetries;
+        // A zero retry budget still permits the initial query.
+        MAX_RETRIES = Math.max(1, maxRetries);
     }
 
     public enum TABLE_ENGINE {
@@ -62,7 +63,7 @@ public class DBMetadata {
                 String showSchemaQuery = String.format("select engine_full from system.tables where name='%s' and database='%s'",
                         tableName, database);
                 ResultSet rs = stmt.executeQuery(showSchemaQuery);
-                if(rs.wasNull() == false && rs.next()) {
+                if (rs.next()) {
                     String response =  rs.getString(1);
                     result = getEngineFromResponse(response);
                 } else {
@@ -82,16 +83,32 @@ public class DBMetadata {
     public MutablePair<TABLE_ENGINE, String> getEngineFromResponse(String response) {
         MutablePair<TABLE_ENGINE, String> result = new MutablePair<>();
 
-        if(response.contains(TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.engine)) {
-            result.left = TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE;
+        String engine = response.trim();
+        boolean replicated = engine.startsWith(TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.engine);
+        if (replicated || engine.startsWith(TABLE_ENGINE.REPLACING_MERGE_TREE.engine)) {
+            result.left = replicated ? TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE : TABLE_ENGINE.REPLACING_MERGE_TREE;
+            // Some servers return only the engine name. Preserve the connector default in that case.
             result.right = "_version";
-        }
-        else if(response.contains(TABLE_ENGINE.REPLACING_MERGE_TREE.engine)) {
-            result.left = TABLE_ENGINE.REPLACING_MERGE_TREE;
-            result.right = "_version";
-        } else if(response.contains(TABLE_ENGINE.MERGE_TREE.engine)) {
+            String prefix = replicated ? REPLICATED_REPLACING_MERGE_TREE_VER_PREFIX : REPLACING_MERGE_TREE_VER_PREFIX;
+            if (engine.startsWith(prefix)) {
+                String arguments = engine.substring(prefix.length()).trim();
+                if (replicated && arguments.startsWith("'")) {
+                    // Skip the quoted path and replica name, which may themselves contain commas.
+                    arguments = arguments.replaceFirst("^'[^']*'\\s*,\\s*'[^']*'\\s*,?\\s*", "");
+                }
+                int end = arguments.indexOf(')');
+                if (end > 0) {
+                    String columns = arguments.substring(0, end).replace("`", "").trim();
+                    result.right = replicated ? columns.replaceAll("\\s*,\\s*", ",") : columns;
+                }
+            }
+        } else if (engine.startsWith(COLLAPSING_MERGE_TREE_SIGN_PREFIX)) {
+            result.left = TABLE_ENGINE.COLLAPSING_MERGE_TREE;
+            result.right = engine.substring(COLLAPSING_MERGE_TREE_SIGN_PREFIX.length(), engine.indexOf(')'))
+                    .replace("`", "").trim();
+        } else if (engine.contains(TABLE_ENGINE.MERGE_TREE.engine)) {
             result.left = TABLE_ENGINE.MERGE_TREE;
-        }  else {
+        } else {
             result.left = TABLE_ENGINE.DEFAULT;
         }
 
@@ -134,55 +151,38 @@ public class DBMetadata {
                                                            String database,
                                                            ClickHouseSinkConnectorConfig config) {
 
-        // Add retry logic.
-        int retryCount = 0;
-        Set<String> aliasColumns = new HashSet<>();
-            try {
-                aliasColumns = getAliasAndMaterializedColumnsForTableAndDatabase(tableName, database, conn);
-            } catch(Exception e) {
-                log.error("Error getting alias columns", e);
-            }
-        LinkedHashMap<String, String> result = new LinkedHashMap<>();
-        // Add retry logic.
-        retryCount = 0;
-        while (retryCount < MAX_RETRIES) {
+        return readColumns(conn, tableName, database, true);
+    }
+
+    private Map<String, String> readColumns(Connection conn, String tableName, String database, boolean writableOnly) {
+        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
             try {
                 conn = HikariDbSource.initiateNewConnectionIfClosed(conn, database);
-                // 库名必须放在 schemaPattern(第2个参数)位:
-                // clickhouse-jdbc 把 database 映射为 schema(getCatalog() 返回 null),
-                // 传在 catalog 位会被驱动忽略, schemaPattern=null 时等于不做库过滤,
-                // 于是同一台 server 上所有同名表(跨库)的列会被合并成并集返回。
-                ResultSet columns = conn.getMetaData().getColumns(null, database,
-                    tableName, null);
-                while (columns.next()) {
-                    String columnName = columns.getString("COLUMN_NAME");
-                    // should not have _sign column
-                    if (columnName.equals("_sign")) {
-                        continue;
+                Set<String> generated = writableOnly
+                        ? getAliasAndMaterializedColumnsForTableAndDatabase(tableName, database, conn)
+                        : Collections.emptySet();
+                Map<String, String> columns = new LinkedHashMap<>();
+                // ClickHouse uses the JDBC schema for the database. Both arguments are patterns,
+                // so check the returned names as well (e.g. "sales_1" also matches "salesX1").
+                try (ResultSet rs = conn.getMetaData().getColumns(null, database, tableName, null)) {
+                    while (rs.next()) {
+                        if (!tableName.equals(rs.getString("TABLE_NAME"))
+                                || (database != null && !database.equals(rs.getString("TABLE_SCHEM")))) {
+                            continue;
+                        }
+                        String column = rs.getString("COLUMN_NAME");
+                        if (writableOnly && (generated.contains(column) || "YES".equalsIgnoreCase(rs.getString("IS_GENERATEDCOLUMN")))) {
+                            continue;
+                        }
+                        columns.put(column, rs.getString("TYPE_NAME"));
                     }
-                    log.debug("Skipping _sign column");
-                    String typeName = columns.getString("TYPE_NAME");
-
-                    String isGeneratedColumn = columns.getString("IS_GENERATEDCOLUMN");
-              
-                    // Skip generated columns.
-                    if(isGeneratedColumn != null && isGeneratedColumn.equalsIgnoreCase("YES")) {
-                        continue;
-                    }
-                    if(aliasColumns.contains(columnName)) {
-                        log.debug("Skipping alias column: " + columnName);
-                        continue;
-                    }
-                    result.put(columnName, typeName);
                 }
-                columns.close();
-                break;
-            } catch (SQLException sq) {
-                log.error("Exception retrieving Column Metadata", sq);
-                retryCount++;
+                return columns;
+            } catch (SQLException failure) {
+                log.error("Cannot read column metadata for {}.{} (attempt {})", database, tableName, attempt, failure);
             }
         }
-        return result;
+        return new LinkedHashMap<>();
     }
 
     /**
@@ -192,32 +192,21 @@ public class DBMetadata {
     public Set<String> getAliasAndMaterializedColumnsForTableAndDatabase(String tableName, String databaseName,
                                                                          Connection conn) throws SQLException {
 
-        // Add retry logic.
-        int retryCount = 0;
-        Set<String> aliasColumns = new HashSet<>();
-        try {
-            String query = "SELECT name FROM system.columns WHERE (table = '%s') AND (database = '%s') and " +
-            "(default_kind='ALIAS' or default_kind='MATERIALIZED')";
-            String formattedQuery = String.format(query, tableName, databaseName);
-            // Execute query
-            MutablePair<ResultSet, PreparedStatement> result = executeQueryWithResultSet(query, conn, databaseName);
-            ResultSet rs = result.getLeft();
-            PreparedStatement stmt = result.getRight();
-            // Get the list of columns from rs.
-            if(rs != null) {
+        String query = "SELECT name FROM system.columns WHERE table = ? AND database = ? " +
+                "AND default_kind IN ('ALIAS', 'MATERIALIZED')";
+        Set<String> columns = new HashSet<>();
+        conn = HikariDbSource.initiateNewConnectionIfClosed(conn, databaseName);
+        try (PreparedStatement statement = conn.prepareStatement(query)) {
+            statement.setString(1, tableName);
+            statement.setString(2, databaseName);
+            try (ResultSet rs = statement.executeQuery()) {
                 while (rs.next()) {
-                    String response = rs.getString(1);
-                    aliasColumns.add(response);
+                    columns.add(rs.getString(1));
                 }
             }
-            rs.close();
-            stmt.close();
-        } catch(Exception e) {
-            log.error("Error getting alias columns", e);
         }
-        return aliasColumns;
+        return columns;
     }
-
 
     /**
      * Function to execute query.
@@ -226,35 +215,32 @@ public class DBMetadata {
      * @throws SQLException
      */
     public MutablePair<ResultSet, PreparedStatement> executeQueryWithResultSet(String sql, Connection conn, String database) throws Exception {
-        int retryCount = 0;
-        ResultSet rs = null;
-        PreparedStatement ps = null;
-        while (retryCount < MAX_RETRIES) {
+        for (int attempt = 1; ; attempt++) {
+            PreparedStatement ps = null;
             try {
                 conn = HikariDbSource.initiateNewConnectionIfClosed(conn, database);
                 ps = conn.prepareStatement(sql);
-                rs = ps.executeQuery();
-                break;
-            } catch(SQLException sqle) {
-                log.error("Error executing query: Retrying: #" + retryCount + ", SQL: " + sql, sqle);
-                try {
-                    Thread.sleep(1000 * (retryCount + 1));
-                } catch(Exception e) {
-                    log.error("Error initiating DB connection during retry #" + retryCount, e);
-                }
-            } catch(Exception e) {
+                return new MutablePair<>(ps.executeQuery(), ps);
+            } catch (SQLException failure) {
                 if (ps != null) {
                     try {
                         ps.close();
-                    } catch (SQLException se) {
-                        log.warn("Failed to close PreparedStatement", se);
+                    } catch (SQLException closeFailure) {
+                        failure.addSuppressed(closeFailure);
                     }
                 }
-                log.error("Error executing query", e);
-                retryCount++;
+                if (attempt >= MAX_RETRIES) {
+                    throw failure;
+                }
+                log.warn("Retrying metadata query after attempt {}", attempt, failure);
+                try {
+                    Thread.sleep(1000L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw interrupted;
+                }
             }
         }
-        return new MutablePair<>(rs, ps);
     }
 
     private boolean shouldIgnoreDDLError(String errorMessage) {
@@ -263,7 +249,7 @@ public class DBMetadata {
             return true;
         }
         // cannot find column `innerinsttype` to drop.
-        if (errorMessage.contains("Cannot add column") && errorMessage.contains("to drop")) {
+        if (errorMessage.contains("cannot add column") && errorMessage.contains("to drop")) {
             return true;
         }
         return false;
@@ -287,20 +273,20 @@ public class DBMetadata {
         while (retryCount < MAX_RETRIES) {
             try {
                 conn = HikariDbSource.initiateNewConnectionIfClosed(conn, SYSTEM_DB);
-                Statement stmt = conn.createStatement();
-                stmt.execute(sql);
-                break;
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.execute(sql);
+                }
+                return;
             } catch(SQLException sqle) {
-                String errorMessage = sqle.getMessage().toLowerCase();
+                String errorMessage = String.valueOf(sqle.getMessage()).toLowerCase(Locale.ROOT);
                 if (shouldIgnoreDDLError(errorMessage)) {
                     log.info("Ignoring DDL error: " + errorMessage);
                     break;
                 }
                 log.error("Error executing query: Retrying: #" + retryCount + ", SQL: " + sql, sqle);
-                retryCount++;
-            } catch (Exception e) {
-                log.error("Unexpected error executing query: " + sql, e);
-                break;
+                if (++retryCount >= MAX_RETRIES) {
+                    throw sqle;
+                }
             }
         }
     }
@@ -329,62 +315,42 @@ public class DBMetadata {
         return result;
     }
 
-    public Map<String, String> getColumnsDataTypesForTable(Connection conn, String tableName, String database ) {
-
-        // Add retry logic. 
-        int retryCount = 0;
-        LinkedHashMap<String, String> result = new LinkedHashMap<>();
-        while (retryCount < MAX_RETRIES) {
-            try {
-                conn = HikariDbSource.initiateNewConnectionIfClosed(conn, database);
-                ResultSet columns = conn.getMetaData().getColumns(null, database,
-                        tableName, null);
-                while (columns.next()) {
-                    String columnName = columns.getString("COLUMN_NAME");
-                    String typeName = columns.getString("TYPE_NAME");
-                    result.put(columnName, typeName);
-            }
-            break;
-            } catch (Exception sq) {
-                log.error("Exception retrieving Column Metadata", sq);
-                retryCount++;
-            }
-        }
-        return result;
+    public Map<String, String> getColumnsDataTypesForTable(Connection conn, String tableName, String database) {
+        return readColumns(conn, tableName, database, false);
     }
 
     public void truncateTable(Connection conn, String databaseName, String tableName) throws SQLException {
-        int retryCount = 0;
-        PreparedStatement ps = null;
-        while(retryCount < MAX_RETRIES) {
+        for (int attempt = 1; ; attempt++) {
             try {
                 conn = HikariDbSource.initiateNewConnectionIfClosed(conn, databaseName);
-                ps = conn.prepareStatement("TRUNCATE TABLE " + databaseName + "." + tableName);
-                ps.execute();
-                break;
-            } catch (SQLException sqle) {
-                log.error("*** Error: Truncate table statement error, retry attempt: " + retryCount, sqle);
-                retryCount++;
-            } catch (Exception e) {
-                log.error("*** Error: Truncate table statement error, retry attempt: " + retryCount, e);
+                try (PreparedStatement ps = conn.prepareStatement("TRUNCATE TABLE " + databaseName + "." + tableName)) {
+                    ps.execute();
+                }
+                return;
+            } catch (SQLException e) {
+                if (attempt >= MAX_RETRIES) {
+                    throw e;
+                }
+                log.warn("Retrying truncate of {}.{}", databaseName, tableName, e);
             }
         }
     }
 
     public PreparedStatement getPreparedStatement(Connection conn, String sql) throws SQLException {
+        return getPreparedStatement(conn, sql, SYSTEM_DB);
+    }
 
-        int retryCount = 0;
-        PreparedStatement ps = null;
-        while(retryCount < MAX_RETRIES) {
+    public PreparedStatement getPreparedStatement(Connection conn, String sql, String database) throws SQLException {
+        for (int attempt = 1; ; attempt++) {
             try {
-                conn = HikariDbSource.initiateNewConnectionIfClosed(conn, SYSTEM_DB);
-                ps = conn.prepareStatement(sql);
-                break;
+                conn = HikariDbSource.initiateNewConnectionIfClosed(conn, database);
+                return conn.prepareStatement(sql);
             } catch (SQLException e) {
-                log.error("Error getting prepared statement, retry attempt: " + retryCount, e);
-                retryCount++;
+                if (attempt >= MAX_RETRIES) {
+                    throw e;
+                }
+                log.warn("Retrying prepared statement for database {}", database, e);
             }
         }
-        return ps;
     }
 }
