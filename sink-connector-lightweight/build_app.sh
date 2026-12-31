@@ -1,4 +1,3 @@
-#!/bin/bash
-
-mvn clean install -DskipTests=true
-./build_docker.sh
+#!/usr/bin/env bash
+set -euo pipefail
+exec "$(dirname "${BASH_SOURCE[0]}")/build_docker.sh"

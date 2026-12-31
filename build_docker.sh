@@ -1,16 +1,11 @@
-#!/bin/bash
-
-cd sink-connector
-mvn clean install
-
-cd ..
-cd sink-connector-lightweight
-mvn clean install -DskipTests=true
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+./check.sh --docker
 today_date=$(date +%F)
-
-cd ..
-
+image="clickhouse_debezium_embedded:$today_date"
+target="registry.gitlab.com/altinity-public/container-images/$image"
+scripts/build-image.sh "$image"
 docker login registry.gitlab.com
-docker build -f sink-connector-lightweight/Dockerfile -t clickhouse_debezium_embedded:${today_date} . --no-cache
-docker tag clickhouse_debezium_embedded:${today_date} registry.gitlab.com/altinity-public/container-images/clickhouse_debezium_embedded:${today_date}
-docker push registry.gitlab.com/altinity-public/container-images/clickhouse_debezium_embedded:${today_date}
+docker tag "$image" "$target"
+docker push "$target"

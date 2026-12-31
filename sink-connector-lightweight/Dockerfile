@@ -1,4 +1,5 @@
-FROM eclipse-temurin:17-jre-jammy
+FROM eclipse-temurin:21-jre-jammy
+RUN java -XshowSettings:properties -version 2>&1 | grep -q 'java.specification.version = 21$'
 ARG DOCKER_TAG
 ENV DOCKER_TAG=${DOCKER_TAG}
 COPY sink-connector-client/sink-connector-client /sink-connector-client

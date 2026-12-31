@@ -1,5 +1,6 @@
-FROM eclipse-temurin:17-jre-jammy
+FROM eclipse-temurin:21-jre-jammy
+RUN java -XshowSettings:properties -version 2>&1 | grep -q 'java.specification.version = 21$'
 COPY sink-connector-client/sink-connector-client /sink-connector-client
-COPY sink-connector-lightweight/target/clickhouse-debezium-embedded*.jar /app.jar
+COPY sink-connector-lightweight/target/clickhouse-debezium-embedded-*.jar /app.jar
 ENV JAVA_OPTS="-Dlog4jDebug=true"
 ENTRYPOINT ["java", "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005", "-jar","/app.jar", "/config.yml", "com.altinity.clickhouse.debezium.embedded.ClickHouseDebeziumEmbeddedApplication"]

@@ -1,8 +1,10 @@
-#!/bin/bash
-
-mvn clean install -DskipTests=true -Djavac.args="-g"
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+./check.sh
 today_date=$(date +%F)
-
-docker build . -t clickhouse_debezium_embedded:${today_date} --no-cache
-docker tag clickhouse_debezium_embedded:${today_date} harbor.ivocap.com/qti/clickhouse_debezium_embedded:${today_date}
-docker push harbor.ivocap.com/qti/clickhouse_debezium_embedded:${today_date}
+image="clickhouse_debezium_embedded:$today_date"
+target="harbor.ivocap.com/qti/$image"
+scripts/build-image.sh "$image"
+docker tag "$image" "$target"
+docker push "$target"

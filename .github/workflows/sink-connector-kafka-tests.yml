@@ -22,10 +22,10 @@ jobs:
     runs-on: [ self-hosted, on-demand, type-cpx51, image-x86-app-docker-ce ]
     steps:
     - uses: actions/checkout@v2
-    - name: Set up JDK 17
-      uses: actions/setup-java@v2
+    - name: Set up JDK 21
+      uses: actions/setup-java@v4
       with:
-        java-version: '17'
+        java-version: '21'
         distribution: 'temurin'
         cache: maven
     - name: Install maven
@@ -35,4 +35,11 @@ jobs:
       run: mvn -B package -DskipTests=true --file pom.xml
     - name: Run Unit tests
       working-directory: sink-connector
-      run: mvn test --file pom.xml
+      run: |
+        # The pinned Testcontainers client defaults to an API older than Docker 29 accepts.
+        maven=(mvn -B)
+        api=$(docker version --format '{{.Server.MinAPIVersion}}')
+        if [[ $api == 1.* && ${api#1.} -ge 44 ]]; then
+          maven+=("-Dapi.version=$api")
+        fi
+        "${maven[@]}" test
